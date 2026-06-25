@@ -1,0 +1,1399 @@
+#!/usr/bin/env python3
+"""
+jPOS Log Viewer — A terminal UI for navigating large jPOS log files.
+
+Usage:
+    python log_viewer.py [logfile.log]
+
+If no file is specified, picks the first .log file in the current directory.
+"""
+
+import sys
+import os
+import re
+import glob
+import asyncio
+import bisect
+import mmap
+from datetime import datetime
+from typing import Optional
+
+from textual import work, events
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
+from textual.screen import ModalScreen, Screen
+from textual.widgets import (
+    DataTable,
+    Footer,
+    Header,
+    Input,
+    Label,
+    Static,
+    Switch,
+    Checkbox,
+    ProgressBar,
+    RichLog,
+)
+from textual.message import Message
+from textual.reactive import reactive
+
+from rich.text import Text
+from rich.syntax import Syntax
+
+from parser import (
+    LogEntry,
+    index_entries,
+    read_entry_body,
+)
+
+
+# ─── Color scheme for log types ───────────────────────────────────────────────
+
+TYPE_STYLES = {
+    "exception": "bold red",
+    "error": "red",
+    "warn": "yellow",
+    "abort": "magenta",
+    "commit": "cyan",
+    "info": "green",
+}
+
+# Short text badges shown next to the log type (no emojis).
+TYPE_BADGES = {
+    "exception": "EXC",
+    "error": "ERR",
+    "warn": "WRN",
+    "abort": "ABT",
+    "commit": "CMT",
+    "info": "INF",
+    "debug": "DBG",
+    "trace": "TRC",
+}
+
+
+def _fmt_size(size_bytes):
+    """Format file size in human-readable form."""
+    sz = float(size_bytes)
+    for unit in ['B', 'KB', 'MB', 'GB']:
+        if sz < 1024:
+            return f"{sz:.1f} {unit}"
+        sz /= 1024
+    return f"{sz:.1f} TB"
+
+
+# ─── Help Screen ──────────────────────────────────────────────────────────────
+
+HELP_TEXT = """\
++======================================================+
+|              jPOS Log Viewer -- Help                  |
++======================================================+
+|                                                      |
+|  NAVIGATION                                          |
+|  ---------                                           |
+|  Up/k       Move up                                  |
+|  Down/j     Move down                                |
+|  PgUp/PgDn  Page up / Page down                      |
+|  g          Jump to first entry                       |
+|  G          Jump to last entry                        |
+|  t          Jump to timestamp                         |
+|                                                      |
+|  VIEWS                                               |
+|  -----                                               |
+|  Enter      Open detail view for selected entry       |
+|  Escape/q   Close detail view / Go back               |
+|  In detail: / search, n/N next/prev, e export entry   |
+|                                                      |
+|  SEARCH                                              |
+|  ------                                              |
+|  /          Open search bar (Enter to run)            |
+|  n          Next match (matches stay highlighted)     |
+|  N          Previous match                            |
+|  Ctrl+R     Toggle regex search                       |
+|                                                      |
+|  FILTER                                              |
+|  ------                                              |
+|  f          Open/close filter panel                   |
+|  c          Clear all filters                         |
+|                                                      |
+|  ACTIONS                                             |
+|  -------                                             |
+|  m          Bookmark/unbookmark current entry          |
+|  '          Jump to next bookmark                     |
+|  y          Copy current entry to clipboard            |
+|  e          Export entries to a chosen path            |
+|  ?          Toggle this help screen                   |
+|  Q          Quit                                      |
+|                                                      |
++======================================================+
+"""
+
+
+class HelpScreen(ModalScreen[None]):
+    """Full-screen help overlay."""
+
+    BINDINGS = [
+        Binding("escape", "dismiss", "Close"),
+        Binding("question_mark", "dismiss", "Close"),
+        Binding("q", "dismiss", "Close"),
+    ]
+
+    DEFAULT_CSS = """
+    HelpScreen {
+        align: center middle;
+    }
+    HelpScreen > Container {
+        width: 62;
+        height: 46;
+        background: $surface;
+        border: heavy $accent;
+        padding: 1 2;
+    }
+    HelpScreen Static {
+        width: 100%;
+        color: $text;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Container():
+            yield Static(HELP_TEXT)
+
+
+# ─── Detail Screen ────────────────────────────────────────────────────────────
+
+class DetailScreen(ModalScreen[None]):
+    """Shows full detail of a single log entry with vim/less style syntax and search highlighting."""
+
+    BINDINGS = [
+        Binding("escape", "handle_escape", "Back/Close Search"),
+        Binding("q", "dismiss", "Back"),
+        Binding("slash", "open_search", "Search"),
+        Binding("n", "next_match", "Next Match"),
+        Binding("N", "prev_match", "Prev Match"),
+        Binding("e", "export_entry", "Export"),
+    ]
+
+    DEFAULT_CSS = """
+    DetailScreen {
+        align: center middle;
+    }
+    DetailScreen > Vertical {
+        width: 100%;
+        height: 100%;
+        background: $surface;
+        border: none;
+        padding: 0 1;
+    }
+    DetailScreen #detail-header {
+        height: auto;
+        max-height: 5;
+        color: $text;
+        text-style: bold;
+        padding: 0 1 1 1;
+        border-bottom: heavy $accent;
+        margin-bottom: 1;
+    }
+    DetailScreen #detail-body {
+        height: 1fr;
+        border: none;
+        padding: 0;
+    }
+    DetailScreen #detail-search-bar {
+        height: 1;
+        background: $surface;
+        display: none;
+        padding: 0;
+    }
+    DetailScreen #detail-search-bar.visible {
+        display: block;
+    }
+    DetailScreen #detail-search-prompt {
+        width: 1;
+        height: 1;
+        color: $accent;
+        text-style: bold;
+    }
+    DetailScreen #detail-search-input {
+        width: 1fr;
+        height: 1;
+        border: none;
+        background: transparent;
+        padding: 0;
+    }
+    DetailScreen #detail-search-info {
+        width: auto;
+        height: 1;
+        color: $text-muted;
+        padding: 0 1;
+    }
+    """
+
+    def __init__(self, entry: LogEntry, filepath: str) -> None:
+        super().__init__()
+        self.entry = entry
+        self.filepath = filepath
+        self.search_query = ""
+        self.match_indices = []
+        self.current_match_idx = -1
+
+    def compose(self) -> ComposeResult:
+        e = self.entry
+        badge = TYPE_BADGES.get(e.log_type, e.log_type[:3].upper())
+        style_name = TYPE_STYLES.get(e.log_type, "white")
+        header_text = (
+            f"[{style_name}]{badge} {e.log_type.upper()}[/]  "
+            f"| {e.timestamp}  | {e.realm}  | {e.lifespan or '--'}  | Line {e.line_number}"
+        )
+        if e.txn_manager:
+            header_text += f"\nTxnMgr: {e.txn_manager}  | API: {e.api_name or '--'}"
+        with Vertical():
+            yield Static(header_text, id="detail-header", markup=True)
+            with VerticalScroll(id="detail-body"):
+                yield Static(id="detail-code", expand=True)
+            with Horizontal(id="detail-search-bar"):
+                yield Static("/", id="detail-search-prompt")
+                yield Input(placeholder="", id="detail-search-input")
+                yield Static("", id="detail-search-info")
+
+    def on_mount(self) -> None:
+        self.highlight_body()
+        # Focus the text body viewport by default so bindings work instantly
+        self.query_one("#detail-body", VerticalScroll).focus()
+
+    def highlight_body(self) -> None:
+        body = read_entry_body(self.filepath, self.entry)
+        text = self.get_highlighted_body(body, self.search_query)
+        self.query_one("#detail-code", Static).update(text)
+
+    def get_highlighted_body(self, body: str, query: str = "") -> Text:
+        lines = body.splitlines()
+        text = Text()
+        for idx, line in enumerate(lines, 1):
+            line_num_str = f"{idx:4} │ "
+            text.append(line_num_str, style="dim white")
+            
+            line_text = Text(line)
+            # Basic XML highlighting rules
+            line_text.highlight_regex(r'(<!--.*?-->)', "italic green")
+            line_text.highlight_regex(r'(</?[a-zA-Z0-9_\-:]+)', "bold cyan")
+            line_text.highlight_regex(r'([a-zA-Z0-9_\-:]+="[^"]*")', "yellow")
+            line_text.highlight_regex(r'(/?>)', "bold cyan")
+            
+            if query:
+                is_current = (
+                    self.match_indices and 
+                    0 <= self.current_match_idx < len(self.match_indices) and 
+                    (idx - 1) == self.match_indices[self.current_match_idx]
+                )
+                style = "bold white on red" if is_current else "bold black on yellow"
+                line_text.highlight_regex(re.compile(re.escape(query), re.IGNORECASE), style)
+                
+            text.append(line_text)
+            text.append("\n")
+        return text
+
+    def action_handle_escape(self) -> None:
+        search_bar = self.query_one("#detail-search-bar", Horizontal)
+        if search_bar.has_class("visible"):
+            # Close search box, reset highlighting
+            search_bar.remove_class("visible")
+            self.query_one("#detail-search-input", Input).value = ""
+            self.search_query = ""
+            self.perform_search(scroll=False)
+            self.query_one("#detail-body", VerticalScroll).focus()
+        else:
+            # If search is closed but we have active search highlights, clear them first (like vim :nohl)
+            if self.search_query:
+                self.search_query = ""
+                self.perform_search(scroll=False)
+            else:
+                # Standard exit back to dashboard
+                self.dismiss()
+
+    def action_open_search(self) -> None:
+        search_bar = self.query_one("#detail-search-bar", Horizontal)
+        search_bar.add_class("visible")
+        search_input = self.query_one("#detail-search-input", Input)
+        search_input.value = ""
+        # The bar was display:none until just now; focus only after it is laid out,
+        # otherwise the input cannot take focus and keys leak to screen bindings.
+        self.call_after_refresh(search_input.focus)
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "detail-search-input":
+            self.search_query = event.value.strip()
+            # Perform search live as user types, but don't jump scroll positioning
+            self.perform_search(scroll=False)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "detail-search-input":
+            # Search submitted, hide prompt bar and jump focus back to text viewport
+            search_bar = self.query_one("#detail-search-bar", Horizontal)
+            search_bar.remove_class("visible")
+            if self.match_indices:
+                self.current_match_idx = 0
+                self.scroll_to_match()
+                self.highlight_body()
+            self.query_one("#detail-body", VerticalScroll).focus()
+
+    def perform_search(self, scroll: bool = True) -> None:
+        body = read_entry_body(self.filepath, self.entry)
+        lines = body.splitlines()
+        self.match_indices = []
+        if self.search_query:
+            query_lower = self.search_query.lower()
+            for idx, line in enumerate(lines):
+                if query_lower in line.lower():
+                    self.match_indices.append(idx)
+            
+            if self.match_indices:
+                if self.current_match_idx == -1 or self.current_match_idx >= len(self.match_indices):
+                    self.current_match_idx = 0
+                if scroll:
+                    self.scroll_to_match()
+            else:
+                self.current_match_idx = -1
+        else:
+            self.current_match_idx = -1
+            
+        self.highlight_body()
+        self.update_search_info()
+
+    def scroll_to_match(self) -> None:
+        if self.match_indices and 0 <= self.current_match_idx < len(self.match_indices):
+            line_idx = self.match_indices[self.current_match_idx]
+            body_container = self.query_one("#detail-body", VerticalScroll)
+            body_container.scroll_to(y=max(0, line_idx - 5), animate=False)
+
+    def update_search_info(self) -> None:
+        info_label = self.query_one("#detail-search-info", Static)
+        if self.search_query:
+            num_matches = len(self.match_indices)
+            if num_matches > 0:
+                info_label.update(f"Match {self.current_match_idx + 1} of {num_matches}")
+            else:
+                info_label.update("No matches found")
+        else:
+            info_label.update("")
+
+    def action_next_match(self) -> None:
+        if self.match_indices:
+            self.current_match_idx = (self.current_match_idx + 1) % len(self.match_indices)
+            self.scroll_to_match()
+            self.highlight_body()
+            self.update_search_info()
+
+    def action_prev_match(self) -> None:
+        if self.match_indices:
+            self.current_match_idx = (self.current_match_idx - 1) % len(self.match_indices)
+            self.scroll_to_match()
+            self.highlight_body()
+            self.update_search_info()
+
+    def action_export_entry(self) -> None:
+        """Export the currently open log entry to a path chosen by the user."""
+        e = self.entry
+        default_name = f"log_entry_{e.index}.xml"
+        default_path = os.path.join(os.path.dirname(self.filepath) or ".", default_name)
+
+        def on_result(dest: str) -> None:
+            if not dest:
+                return
+            dest = os.path.expanduser(dest.strip())
+            # If a directory was given, append the default filename.
+            if os.path.isdir(dest) or dest.endswith(os.sep):
+                dest = os.path.join(dest, default_name)
+            try:
+                parent = os.path.dirname(dest)
+                if parent and not os.path.exists(parent):
+                    os.makedirs(parent, exist_ok=True)
+                body = read_entry_body(self.filepath, self.entry)
+                with open(dest, "w", encoding="utf-8") as f:
+                    f.write(body)
+                    if not body.endswith("\n"):
+                        f.write("\n")
+                self.app.notify(f"Saved entry to {dest}", severity="information")
+            except Exception as exc:
+                self.app.notify(f"Export failed: {exc}", severity="error")
+
+        self.app.push_screen(
+            ExportPathScreen(default_path, title="Export this log entry"),
+            callback=on_result,
+        )
+
+
+# ─── Export Path Screen ──────────────────────────────────────────────────────
+
+class ExportPathScreen(ModalScreen[str]):
+    """Dialog asking the user where to save an export."""
+
+    BINDINGS = [
+        Binding("escape", "dismiss_empty", "Cancel"),
+    ]
+
+    DEFAULT_CSS = """
+    ExportPathScreen {
+        align: center middle;
+    }
+    ExportPathScreen > Vertical {
+        width: 80;
+        max-width: 90%;
+        height: auto;
+        background: $surface;
+        border: heavy $accent;
+        padding: 1 2;
+    }
+    ExportPathScreen .title {
+        text-style: bold;
+        color: $accent;
+        margin-bottom: 1;
+    }
+    ExportPathScreen Input {
+        margin-top: 1;
+    }
+    ExportPathScreen .hint {
+        color: $text-muted;
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self, default_path: str, title: str = "Export") -> None:
+        super().__init__()
+        self.default_path = default_path
+        self.title_text = title
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(self.title_text, classes="title")
+            yield Static("Enter a destination path (file or directory):")
+            yield Input(value=self.default_path, id="export-path-input")
+            yield Static("Enter to save  -  Esc to cancel", classes="hint")
+
+    def on_mount(self) -> None:
+        inp = self.query_one("#export-path-input", Input)
+        inp.focus()
+        # Place the cursor at the end so the path is easy to edit.
+        inp.cursor_position = len(inp.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value)
+
+    def action_dismiss_empty(self) -> None:
+        self.dismiss("")
+
+
+# ─── Timestamp Jump Screen ───────────────────────────────────────────────────
+
+class TimestampJumpScreen(ModalScreen[str]):
+    """Dialog to jump to a specific timestamp."""
+
+    BINDINGS = [
+        Binding("escape", "dismiss_empty", "Cancel"),
+    ]
+
+    DEFAULT_CSS = """
+    TimestampJumpScreen {
+        align: center middle;
+    }
+    TimestampJumpScreen > Vertical {
+        width: 60;
+        height: 11;
+        background: $surface;
+        border: heavy $accent;
+        padding: 1 2;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("Jump to Timestamp", classes="title")
+            yield Static("Format: YYYY-MM-DDTHH:MM:SS or HH:MM:SS")
+            yield Input(placeholder="e.g. 2026-03-30T12:00:00 or 12:00:00", id="ts-input")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value)
+
+    def action_dismiss_empty(self) -> None:
+        self.dismiss("")
+
+
+# ─── Filter Panel ─────────────────────────────────────────────────────────────
+
+class FilterPanel(Container):
+    """Sidebar filter panel."""
+
+    DEFAULT_CSS = """
+    FilterPanel {
+        width: 38;
+        height: 100%;
+        background: $surface;
+        border-left: heavy $accent;
+        padding: 1 2;
+        dock: right;
+        display: none;
+    }
+    FilterPanel.visible {
+        display: block;
+    }
+    FilterPanel .filter-title {
+        text-style: bold;
+        color: $accent;
+        margin-bottom: 1;
+    }
+    FilterPanel .filter-section {
+        margin-bottom: 1;
+    }
+    FilterPanel Label {
+        margin-top: 1;
+    }
+    FilterPanel Input {
+        margin-top: 0;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Static("Filters", classes="filter-title")
+        yield Static("--- Log Type ---", classes="filter-section")
+        for lt in ["info", "commit", "abort", "warn", "error", "exception"]:
+            yield Checkbox(lt.upper(), value=True, id=f"filter-{lt}")
+        yield Static("--- Realm ---", classes="filter-section")
+        yield Label("Contains:")
+        yield Input(placeholder="e.g. TransactionManager", id="filter-realm")
+        yield Static("--- API Name ---", classes="filter-section")
+        yield Label("Contains:")
+        yield Input(placeholder="e.g. RESPHBT or APP_GENERATE", id="filter-api")
+        yield Static("--- Time Range ---", classes="filter-section")
+        yield Label("From:")
+        yield Input(placeholder="HH:MM:SS", id="filter-time-from")
+        yield Label("To:")
+        yield Input(placeholder="HH:MM:SS", id="filter-time-to")
+
+
+# ─── Widgets ─────────────────────────────────────────────────────────────────
+
+class LogDataTable(DataTable):
+    """DataTable that asks the app to refit its last column whenever it resizes."""
+
+    def on_resize(self, event: events.Resize) -> None:
+        app = self.app
+        stretch = getattr(app, "_stretch_preview_column", None)
+        if stretch is not None:
+            # event.size is this table's new width — use it directly to avoid
+            # reading a stale size mid-layout.
+            stretch(event.size.width)
+
+
+# ─── Main Application ────────────────────────────────────────────────────────
+
+class LogViewerApp(App):
+    """jPOS Log Viewer -- TUI for navigating large log files."""
+
+    TITLE = "jPOS Log Viewer"
+    SUB_TITLE = ""
+
+    CSS = """
+    Screen {
+        background: $surface;
+    }
+
+    #main-container {
+        height: 1fr;
+    }
+
+    #log-table {
+        height: 1fr;
+    }
+
+    #loading-container {
+        align: center middle;
+        height: 100%;
+        width: 100%;
+    }
+
+    #loading-label {
+        text-align: center;
+        margin-bottom: 1;
+        text-style: bold;
+        color: $accent;
+    }
+
+    #loading-progress {
+        width: 60;
+    }
+
+    #loading-stats {
+        text-align: center;
+        margin-top: 1;
+        color: $text-muted;
+    }
+
+    #search-bar {
+        height: 3;
+        background: $boost;
+        border-top: heavy $accent;
+        display: none;
+        padding: 0 2;
+    }
+
+    #search-bar.visible {
+        display: block;
+    }
+
+    #search-prompt {
+        width: auto;
+        height: 3;
+        color: $accent;
+        text-style: bold;
+        padding: 0 1 0 0;
+        content-align: center middle;
+    }
+
+    #search-input {
+        width: 1fr;
+        height: 3;
+        border: none;
+    }
+
+    #regex-label {
+        width: auto;
+        padding: 0 2;
+        background: $accent-muted;
+        color: $text;
+        text-style: bold;
+        margin-left: 2;
+        content-align: center middle;
+    }
+
+    #search-info {
+        width: auto;
+        min-width: 20;
+        padding: 0 2;
+        color: $text-muted;
+        content-align: right middle;
+    }
+
+    #status-bar {
+        dock: bottom;
+        height: 1;
+        background: $primary;
+        color: $text;
+        padding: 0 2;
+    }
+
+    DataTable {
+        height: 1fr;
+    }
+
+    DataTable > .datatable--header {
+        text-style: bold;
+        background: $primary-background;
+        color: $text;
+    }
+
+    DataTable > .datatable--cursor {
+        background: $accent;
+        color: $text;
+    }
+    """
+
+    BINDINGS = [
+        Binding("question_mark", "help", "Help (?)"),
+        Binding("slash", "search", "Search (/)"),
+        Binding("f", "toggle_filter", "Filter (f)"),
+        Binding("n", "next_match", "Next (n)", show=False),
+        Binding("N", "prev_match", "Prev (N)", show=False),
+        Binding("g", "go_first", "First (g)", show=False),
+        Binding("G", "go_last", "Last (G)", show=False),
+        Binding("t", "jump_timestamp", "Go to time (t)"),
+        Binding("m", "bookmark", "Bookmark (m)", show=False),
+        Binding("apostrophe", "next_bookmark", "Next bookmark (')", show=False),
+        Binding("y", "copy_entry", "Copy (y)", show=False),
+        Binding("e", "export", "Export (e)", show=False),
+        Binding("c", "clear_filters", "Clear filters (c)", show=False),
+        Binding("ctrl+r", "toggle_regex", "Toggle Regex (Ctrl+R)", show=False),
+        Binding("Q", "quit", "Quit (Q)"),
+    ]
+
+    # Reactive state
+    entry_count = reactive(0)
+    filtered_count = reactive(0)
+    current_position = reactive(0)
+    is_loading = reactive(True)
+    search_query = reactive("")
+    is_regex = reactive(False)
+
+    def __init__(self, filepath: str) -> None:
+        super().__init__()
+        self.filepath = filepath
+        self.filename = os.path.basename(filepath)
+        self.file_size_str = _fmt_size(os.path.getsize(filepath))
+        self.all_entries: list[LogEntry] = []
+        self.filtered_entries: list[LogEntry] = []
+        self.search_matches: list[int] = []  # indices into filtered_entries
+        self.search_match_set: set[int] = set()  # indices into filtered_entries
+        self.current_match_idx: int = -1
+        self.bookmarks: set[int] = set()  # entry indices
+        self._pending_cursor_row: Optional[int] = None
+        self.SUB_TITLE = f"{self.filename} ({self.file_size_str})"
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+
+        with Container(id="loading-container"):
+            yield Static("Loading log file...", id="loading-label")
+            yield ProgressBar(id="loading-progress", total=100, show_eta=False)
+            yield Static("", id="loading-stats")
+
+        with Horizontal(id="main-container"):
+            table = LogDataTable(id="log-table", cursor_type="row", zebra_stripes=True)
+            table.display = False
+            yield table
+            yield FilterPanel(id="filter-panel")
+
+        with Horizontal(id="search-bar"):
+            yield Static("/", id="search-prompt")
+            yield Input(placeholder="Type to search, Enter to run...", id="search-input")
+            yield Static("MODE: TEXT", id="regex-label")
+            yield Static("", id="search-info")
+
+        yield Static("", id="status-bar")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one("#log-table", DataTable)
+        # Fixed widths for the metadata columns keep the layout stable as rows
+        # stream in; only Preview flexes to fill the remaining terminal width.
+        table.add_column("#", width=7)
+        table.add_column("Timestamp", width=12)
+        table.add_column("Realm", width=18)
+        table.add_column("Type", width=9)
+        table.add_column("Lifespan", width=8)
+        table.add_column("TxnMgr", width=16)
+        table.add_column("ApiName", width=14)
+        table.add_column("Preview", width=40)
+        self._load_entries()
+
+    @work(thread=True)
+    def _load_entries(self) -> None:
+        """Load log entries in a background thread using mmap-based indexer."""
+        self.call_from_thread(self._update_loading_label, "Indexing log entries...")
+
+        def on_progress(bytes_done: int, total: int) -> None:
+            pct = min(int((bytes_done / max(total, 1)) * 100), 100)
+            self.call_from_thread(self._update_progress, pct)
+
+        entries = index_entries(self.filepath, progress_callback=on_progress)
+
+        self.all_entries = entries
+        self.filtered_entries = list(entries)
+        self.entry_count = len(entries)
+        self.filtered_count = len(entries)
+
+        self.call_from_thread(self._finish_loading)
+
+    def _update_loading_label(self, text: str) -> None:
+        try:
+            self.query_one("#loading-label", Static).update(text)
+        except NoMatches:
+            pass
+
+    def _update_progress(self, pct: int) -> None:
+        try:
+            self.query_one("#loading-progress", ProgressBar).update(progress=pct)
+            self.query_one("#loading-stats", Static).update(f"{pct}% indexed...")
+        except NoMatches:
+            pass
+
+    def _finish_loading(self) -> None:
+        self.is_loading = False
+        try:
+            self.query_one("#loading-container", Container).display = False
+        except NoMatches:
+            pass
+
+        table = self.query_one("#log-table", DataTable)
+        table.display = True
+        self._populate_table()
+        self._update_status()
+
+    @work(exclusive=True)
+    async def _populate_table(self) -> None:
+        """Fill the DataTable with current filtered entries in batches."""
+        table = self.query_one("#log-table", DataTable)
+        table.clear()
+
+        batch_size = 1000
+        row_batch = []
+
+        for idx, entry in enumerate(self.filtered_entries):
+            style = TYPE_STYLES.get(entry.log_type, "white")
+            is_bookmarked = entry.index in self.bookmarks
+            is_matched = entry.index in self.search_match_set
+
+            bookmark_marker = ">> " if is_bookmarked else ""
+            row_style = f"{style} bold reverse" if is_matched else style
+
+            row = [
+                Text(f"{bookmark_marker}{entry.index}", style=row_style),
+                Text(entry.timestamp[11:] if len(entry.timestamp) > 11 else entry.timestamp, style=row_style),
+                Text(entry.realm_short, style=row_style),
+                Text(entry.log_type.upper(), style=row_style),
+                Text(entry.lifespan or "--", style=row_style),
+                Text(entry.txn_manager or "--", style="bold cyan" if entry.txn_manager else row_style),
+                Text(entry.api_name or "--", style="bold white" if entry.api_name else row_style),
+                Text(entry.preview, style=row_style),
+            ]
+            row_batch.append((row, str(entry.index)))
+
+            if len(row_batch) >= batch_size:
+                for r, key in row_batch:
+                    table.add_row(*r, key=key)
+                row_batch.clear()
+                await asyncio.sleep(0.001)
+
+        if row_batch:
+            for r, key in row_batch:
+                table.add_row(*r, key=key)
+
+        self.filtered_count = len(self.filtered_entries)
+        # Stretch after the next refresh, once content widths have been measured.
+        self.call_after_refresh(self._stretch_preview_column)
+
+        # Apply any cursor move that was requested while the table was filling.
+        if self._pending_cursor_row is not None and table.row_count > 0:
+            target = min(self._pending_cursor_row, table.row_count - 1)
+            table.move_cursor(row=target)
+            self._pending_cursor_row = None
+
+        self._update_status()
+
+    def _update_status(self) -> None:
+        """Update the status bar."""
+        parts = [f"{self.filtered_count:,}/{self.entry_count:,} entries"]
+
+        if self.search_query:
+            mode = "regex" if self.is_regex else "text"
+            parts.append(
+                f'Search: "{self.search_query}" ({mode}) -- '
+                f"{len(self.search_matches)} matches"
+            )
+
+        # Active filters summary
+        filter_parts = self._get_active_filter_summary()
+        if filter_parts:
+            parts.append(f"Filters: {filter_parts}")
+
+        try:
+            # Current cursor position
+            table = self.query_one("#log-table", DataTable)
+            if table.row_count > 0:
+                cursor_row = table.cursor_row
+                parts.insert(0, f"Row {cursor_row + 1}/{table.row_count}")
+
+            self.query_one("#status-bar", Static).update("  |  ".join(parts))
+        except NoMatches:
+            pass
+
+    def _get_active_filter_summary(self) -> str:
+        """Get a summary string of active filters."""
+        parts = []
+        try:
+            # Type filters
+            disabled_types = []
+            for lt in ["info", "commit", "abort", "warn", "error", "exception"]:
+                cb = self.query_one(f"#filter-{lt}", Checkbox)
+                if not cb.value:
+                    disabled_types.append(lt)
+            if disabled_types:
+                parts.append(f"hiding: {','.join(disabled_types)}")
+
+            # Realm filter
+            realm_input = self.query_one("#filter-realm", Input)
+            if realm_input.value:
+                parts.append(f"realm~{realm_input.value}")
+
+            # API name filter
+            api_input = self.query_one("#filter-api", Input)
+            if api_input.value:
+                parts.append(f"api~{api_input.value}")
+
+            # Time filters
+            time_from = self.query_one("#filter-time-from", Input).value
+            time_to = self.query_one("#filter-time-to", Input).value
+            if time_from:
+                parts.append(f"from:{time_from}")
+            if time_to:
+                parts.append(f"to:{time_to}")
+        except NoMatches:
+            pass
+
+        return ", ".join(parts)
+
+    def _apply_filters(self) -> None:
+        """Apply all active filters to the entry list."""
+        if self.is_loading:
+            return
+
+        filtered = self.all_entries
+
+        try:
+            # Type filter
+            enabled_types = set()
+            for lt in ["info", "commit", "abort", "warn", "error", "exception"]:
+                cb = self.query_one(f"#filter-{lt}", Checkbox)
+                if cb.value:
+                    enabled_types.add(lt)
+            if len(enabled_types) < 6:
+                filtered = [e for e in filtered if e.log_type in enabled_types]
+
+            # Realm filter
+            realm_filter = self.query_one("#filter-realm", Input).value.strip()
+            if realm_filter:
+                realm_lower = realm_filter.lower()
+                filtered = [e for e in filtered if realm_lower in e.realm.lower()]
+
+            # API name filter
+            api_filter = self.query_one("#filter-api", Input).value.strip()
+            if api_filter:
+                api_lower = api_filter.lower()
+                filtered = [e for e in filtered if api_lower in e.api_name.lower()]
+
+            # Time range filter
+            time_from = self.query_one("#filter-time-from", Input).value.strip()
+            time_to = self.query_one("#filter-time-to", Input).value.strip()
+
+            if time_from or time_to:
+                new_filtered = []
+                for e in filtered:
+                    ts_time = e.timestamp[11:19] if len(e.timestamp) > 18 else ""
+                    if time_from and ts_time < time_from:
+                        continue
+                    if time_to and ts_time > time_to:
+                        continue
+                    new_filtered.append(e)
+                filtered = new_filtered
+
+        except NoMatches:
+            pass
+
+        self.filtered_entries = filtered
+        # Search highlights matching rows in place (it does not hide non-matches),
+        # so recompute which visible rows are matches after filtering.
+        self._recompute_search_rows()
+        self._populate_table()
+
+        self._update_status()
+
+    def _recompute_search_rows(self) -> None:
+        """Map matched entries onto their row positions in the current view."""
+        self.search_matches = [
+            i for i, e in enumerate(self.filtered_entries)
+            if e.index in self.search_match_set
+        ]
+        if self.search_matches:
+            if not (0 <= self.current_match_idx < len(self.search_matches)):
+                self.current_match_idx = 0
+        else:
+            self.current_match_idx = -1
+
+    def _stretch_preview_column(self, table_width: Optional[int] = None) -> None:
+        """Grow the last (Preview) column so the table fills the full terminal width."""
+        try:
+            table = self.query_one("#log-table", DataTable)
+        except NoMatches:
+            return
+        cols = list(table.ordered_columns)
+        if not cols:
+            return
+        total = table_width if table_width is not None else table.size.width
+        if total <= 0:
+            # Layout not ready yet; try again on the next refresh.
+            self.call_after_refresh(self._stretch_preview_column)
+            return
+        preview_col = cols[-1]
+        # Reset to auto so its own render width doesn't inflate the "used" total
+        # before we recompute against every other column's measured width.
+        preview_col.auto_width = True
+        pad = table.cell_padding * 2
+        used = sum(col.get_render_width(table) for col in cols[:-1])
+        used += table._row_label_column_width
+        # Leave a column for a possible vertical scrollbar.
+        avail_content = total - used - pad - 1
+        preview_col.auto_width = False
+        preview_col.width = max(12, avail_content)
+        table._require_update_dimensions = True
+        table.refresh()
+
+    # ─── Key actions ──────────────────────────────────────────────────────
+
+    def action_help(self) -> None:
+        self.push_screen(HelpScreen())
+
+    def action_search(self) -> None:
+        search_bar = self.query_one("#search-bar", Horizontal)
+        search_bar.toggle_class("visible")
+        if search_bar.has_class("visible"):
+            search_input = self.query_one("#search-input", Input)
+            self.call_after_refresh(search_input.focus)
+        else:
+            self.search_query = ""
+            self.search_matches = []
+            self.search_match_set = set()
+            self.current_match_idx = -1
+            try:
+                self.query_one("#search-info", Static).update("")
+            except NoMatches:
+                pass
+            self._populate_table()  # Refresh table without search highlighting
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "search-input":
+            self._do_search(event.value)
+        elif event.input.id in ("filter-realm", "filter-api", "filter-time-from", "filter-time-to"):
+            self._apply_filters()
+
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        if event.checkbox.id and event.checkbox.id.startswith("filter-"):
+            self._apply_filters()
+
+    def _do_search(self, query: str, update_table: bool = True) -> None:
+        """Search the full body text of every entry (via mmap) and highlight matches.
+
+        Matching rows stay highlighted in place; n / N jump between them.
+        """
+        query = query.strip()
+        if not query:
+            self.search_query = ""
+            self.search_matches = []
+            self.search_match_set = set()
+            self.current_match_idx = -1
+            try:
+                self.query_one("#search-info", Static).update("")
+            except NoMatches:
+                pass
+            if update_table:
+                self._populate_table()
+            self._update_status()
+            return
+
+        self.search_query = query
+
+        query_bytes = query.encode('utf-8', errors='ignore')
+        is_regex = self.is_regex
+
+        matched_entry_indices = set()
+        offsets = [e.byte_offset for e in self.all_entries]
+
+        try:
+            with open(self.filepath, 'rb') as fh:
+                with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                    if is_regex:
+                        regex = re.compile(query_bytes, re.IGNORECASE)
+                    else:
+                        regex = re.compile(re.escape(query_bytes), re.IGNORECASE)
+
+                    for m in regex.finditer(mm):
+                        pos = m.start()
+                        idx = bisect.bisect_right(offsets, pos) - 1
+                        if idx >= 0:
+                            entry = self.all_entries[idx]
+                            if entry.byte_offset <= pos < entry.byte_offset + entry.byte_length:
+                                matched_entry_indices.add(entry.index)
+        except Exception as e:
+            self.notify(f"Search error: {e}", severity="error")
+            return
+
+        self.search_match_set = matched_entry_indices
+        self.current_match_idx = -1
+        self._recompute_search_rows()
+
+        # Update search info
+        try:
+            info = self.query_one("#search-info", Static)
+            if self.search_matches:
+                info.update(f"Match 1 of {len(self.search_matches)}")
+            else:
+                info.update("No matches")
+        except NoMatches:
+            pass
+
+        if update_table:
+            # Jump the cursor to the first match once the table has been rebuilt.
+            self._pending_cursor_row = self.search_matches[0] if self.search_matches else None
+            self._populate_table()
+
+        self._update_status()
+
+    def action_toggle_regex(self) -> None:
+        self.is_regex = not self.is_regex
+        try:
+            label = self.query_one("#regex-label", Static)
+            label.update("MODE: REGEX" if self.is_regex else "MODE: TEXT")
+        except NoMatches:
+            pass
+        self.notify(f"Regex search {'enabled' if self.is_regex else 'disabled'}")
+        if self.search_query:
+            self._do_search(self.search_query)
+
+    def _go_to_match(self, match_idx: int) -> None:
+        """Navigate to a specific search match."""
+        if not self.search_matches or match_idx < 0:
+            return
+        match_idx = match_idx % len(self.search_matches)
+        self.current_match_idx = match_idx
+        row_idx = self.search_matches[match_idx]
+
+        table = self.query_one("#log-table", DataTable)
+        if row_idx < table.row_count:
+            table.move_cursor(row=row_idx)
+
+        try:
+            info = self.query_one("#search-info", Static)
+            info.update(f"Match {match_idx + 1} of {len(self.search_matches)}")
+        except NoMatches:
+            pass
+        self._update_status()
+
+    def action_next_match(self) -> None:
+        if self.search_matches:
+            self._go_to_match(self.current_match_idx + 1)
+
+    def action_prev_match(self) -> None:
+        if self.search_matches:
+            self._go_to_match(self.current_match_idx - 1)
+
+    def action_toggle_filter(self) -> None:
+        panel = self.query_one("#filter-panel", FilterPanel)
+        panel.toggle_class("visible")
+
+    def action_clear_filters(self) -> None:
+        try:
+            for lt in ["info", "commit", "abort", "warn", "error", "exception"]:
+                self.query_one(f"#filter-{lt}", Checkbox).value = True
+            self.query_one("#filter-realm", Input).value = ""
+            self.query_one("#filter-api", Input).value = ""
+            self.query_one("#filter-time-from", Input).value = ""
+            self.query_one("#filter-time-to", Input).value = ""
+        except NoMatches:
+            pass
+        self._apply_filters()
+        self.notify("Filters cleared", severity="information")
+
+    def action_go_first(self) -> None:
+        table = self.query_one("#log-table", DataTable)
+        if table.row_count > 0:
+            table.move_cursor(row=0)
+        self._update_status()
+
+    def action_go_last(self) -> None:
+        table = self.query_one("#log-table", DataTable)
+        if table.row_count > 0:
+            table.move_cursor(row=table.row_count - 1)
+        self._update_status()
+
+    def action_jump_timestamp(self) -> None:
+        def on_result(ts_str: str) -> None:
+            if not ts_str:
+                return
+            self._jump_to_timestamp(ts_str)
+
+        self.push_screen(TimestampJumpScreen(), callback=on_result)
+
+    def _jump_to_timestamp(self, ts_str: str) -> None:
+        """Jump to the nearest entry at or after the given timestamp."""
+        ts_str = ts_str.strip()
+
+        for i, entry in enumerate(self.filtered_entries):
+            ts = entry.timestamp
+            if ts_str in ts:
+                table = self.query_one("#log-table", DataTable)
+                table.move_cursor(row=i)
+                self._update_status()
+                self.notify(f"Jumped to {entry.timestamp}")
+                return
+
+        self.notify(f"No entry found matching '{ts_str}'", severity="warning")
+
+    def action_bookmark(self) -> None:
+        table = self.query_one("#log-table", DataTable)
+        if table.row_count == 0:
+            return
+        cursor_row = table.cursor_row
+        if cursor_row < len(self.filtered_entries):
+            entry = self.filtered_entries[cursor_row]
+            if entry.index in self.bookmarks:
+                self.bookmarks.discard(entry.index)
+                self.notify(f"Bookmark removed (#{entry.index})")
+            else:
+                self.bookmarks.add(entry.index)
+                self.notify(f"Bookmarked entry #{entry.index}")
+            self._populate_table()
+            table.move_cursor(row=cursor_row)
+
+    def action_next_bookmark(self) -> None:
+        if not self.bookmarks:
+            self.notify("No bookmarks set", severity="warning")
+            return
+
+        table = self.query_one("#log-table", DataTable)
+        current_row = table.cursor_row
+
+        # Find the next bookmarked row after current
+        bookmarked_rows = []
+        for i, entry in enumerate(self.filtered_entries):
+            if entry.index in self.bookmarks:
+                bookmarked_rows.append(i)
+
+        if not bookmarked_rows:
+            return
+
+        # Find next bookmark after current position
+        for row in bookmarked_rows:
+            if row > current_row:
+                table.move_cursor(row=row)
+                self._update_status()
+                return
+
+        # Wrap around to first bookmark
+        table.move_cursor(row=bookmarked_rows[0])
+        self._update_status()
+
+    def action_copy_entry(self) -> None:
+        table = self.query_one("#log-table", DataTable)
+        if table.row_count == 0:
+            return
+        cursor_row = table.cursor_row
+        if cursor_row < len(self.filtered_entries):
+            entry = self.filtered_entries[cursor_row]
+            raw = read_entry_body(self.filepath, entry)
+            try:
+                import pyperclip
+                pyperclip.copy(raw)
+                self.notify("Entry copied to clipboard!")
+            except ImportError:
+                # Fallback: use pbcopy on macOS
+                try:
+                    import subprocess
+                    process = subprocess.Popen(
+                        ['pbcopy'], stdin=subprocess.PIPE
+                    )
+                    process.communicate(raw.encode())
+                    self.notify("Entry copied to clipboard!")
+                except Exception as e:
+                    self.notify(f"Copy failed: {e}", severity="error")
+
+    def action_export(self) -> None:
+        """Export the currently filtered entries to a path chosen by the user."""
+        if not self.filtered_entries:
+            self.notify("No entries to export", severity="warning")
+            return
+
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        default_name = f"exported_logs_{timestamp}.log"
+        default_path = os.path.join(
+            os.path.dirname(self.filepath) or ".", default_name
+        )
+        count = len(self.filtered_entries)
+
+        def on_result(dest: str) -> None:
+            if not dest:
+                return
+            dest = os.path.expanduser(dest.strip())
+            if os.path.isdir(dest) or dest.endswith(os.sep):
+                dest = os.path.join(dest, default_name)
+            try:
+                parent = os.path.dirname(dest)
+                if parent and not os.path.exists(parent):
+                    os.makedirs(parent, exist_ok=True)
+                with open(dest, "w", encoding="utf-8") as f:
+                    f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
+                    f.write('<logger class="org.jpos.util.DailyLogListener">\n')
+                    for entry in self.filtered_entries:
+                        f.write(read_entry_body(self.filepath, entry))
+                        f.write("\n")
+                    f.write("</logger>\n")
+                self.notify(f"Exported {count:,} entries to {dest}", severity="information")
+            except Exception as exc:
+                self.notify(f"Export failed: {exc}", severity="error")
+
+        self.push_screen(
+            ExportPathScreen(default_path, title=f"Export {count:,} filtered entries"),
+            callback=on_result,
+        )
+
+    # ─── DataTable events ─────────────────────────────────────────────────
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        """Open detail view when Enter is pressed on a row."""
+        row_idx = event.cursor_row
+        if row_idx < len(self.filtered_entries):
+            entry = self.filtered_entries[row_idx]
+            self.push_screen(DetailScreen(entry, self.filepath))
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        """Update status bar when cursor moves."""
+        self._update_status()
+
+    def on_key(self, event) -> None:
+        """Handle vim-style navigation keys on the main screen."""
+        # A modal screen (detail / help / export / timestamp) is on top: let it
+        # process its own keys instead of intercepting them here.
+        if len(self.screen_stack) > 1:
+            return
+
+        focused = self.focused
+        if isinstance(focused, Input):
+            if event.key == "escape" and focused.id == "search-input":
+                # Close search bar and return focus to the table.
+                search_bar = self.query_one("#search-bar", Horizontal)
+                search_bar.remove_class("visible")
+                self.query_one("#log-table", DataTable).focus()
+                event.prevent_default()
+            return
+
+        table = self.query_one("#log-table", DataTable)
+
+        if event.key == "j":
+            if table.row_count > 0:
+                table.action_cursor_down()
+                event.prevent_default()
+        elif event.key == "k":
+            if table.row_count > 0:
+                table.action_cursor_up()
+                event.prevent_default()
+
+
+# ─── Entry Point ──────────────────────────────────────────────────────────────
+
+def find_log_file() -> Optional[str]:
+    """Find a .log file in the current directory."""
+    log_files = glob.glob("*.log")
+    if log_files:
+        # Prefer the largest one
+        log_files.sort(key=lambda f: os.path.getsize(f), reverse=True)
+        return log_files[0]
+    return None
+
+
+def main():
+    if len(sys.argv) > 1:
+        filepath = sys.argv[1]
+    else:
+        filepath = find_log_file()
+
+    if not filepath or not os.path.exists(filepath):
+        print("Usage: python log_viewer.py <logfile.log>")
+        print("  or place a .log file in the current directory.")
+        sys.exit(1)
+
+    filepath = os.path.abspath(filepath)
+    print(f"Opening: {filepath} ({_fmt_size(os.path.getsize(filepath))})")
+
+    app = LogViewerApp(filepath)
+    app.run()
+
+
+if __name__ == "__main__":
+    main()

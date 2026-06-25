@@ -1,0 +1,31 @@
+# Virtual environment
+venv/
+.venv/
+env/
+
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# PyInstaller build artifacts
+build/
+dist/
+*.manifest
+
+# Log data files (large, not source)
+*.log
+
+# Archives / bundles
+*.zip
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store
+*.swp
