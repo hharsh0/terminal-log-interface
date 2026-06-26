@@ -578,7 +578,7 @@ class LogDataTable(DataTable):
 
     def on_resize(self, event: events.Resize) -> None:
         app = self.app
-        stretch = getattr(app, "_stretch_preview_column", None)
+        stretch = getattr(app, "_stretch_last_column", None)
         if stretch is not None:
             # event.size is this table's new width — use it directly to avoid
             # reading a stale size mid-layout.
@@ -767,12 +767,10 @@ class LogViewerApp(App):
         # stream in; only Preview flexes to fill the remaining terminal width.
         table.add_column("#", width=7)
         table.add_column("Timestamp", width=12)
-        table.add_column("Realm", width=18)
         table.add_column("Type", width=9)
         table.add_column("Lifespan", width=8)
-        table.add_column("TxnMgr", width=16)
-        table.add_column("ApiName", width=14)
-        table.add_column("Preview", width=40)
+        table.add_column("TxnMgr", width=18)
+        table.add_column("ApiName", width=20)
         self._load_entries()
 
     @work(thread=True)
@@ -838,12 +836,10 @@ class LogViewerApp(App):
             row = [
                 Text(f"{bookmark_marker}{entry.index}", style=row_style),
                 Text(entry.timestamp[11:] if len(entry.timestamp) > 11 else entry.timestamp, style=row_style),
-                Text(entry.realm_short, style=row_style),
                 Text(entry.log_type.upper(), style=row_style),
                 Text(entry.lifespan or "--", style=row_style),
                 Text(entry.txn_manager or "--", style="bold cyan" if entry.txn_manager else row_style),
                 Text(entry.api_name or "--", style="bold white" if entry.api_name else row_style),
-                Text(entry.preview, style=row_style),
             ]
             row_batch.append((row, str(entry.index)))
 
@@ -859,7 +855,7 @@ class LogViewerApp(App):
 
         self.filtered_count = len(self.filtered_entries)
         # Stretch after the next refresh, once content widths have been measured.
-        self.call_after_refresh(self._stretch_preview_column)
+        self.call_after_refresh(self._stretch_last_column)
 
         # Apply any cursor move that was requested while the table was filling.
         if self._pending_cursor_row is not None and table.row_count > 0:
@@ -998,8 +994,8 @@ class LogViewerApp(App):
         else:
             self.current_match_idx = -1
 
-    def _stretch_preview_column(self, table_width: Optional[int] = None) -> None:
-        """Grow the last (Preview) column so the table fills the full terminal width."""
+    def _stretch_last_column(self, table_width: Optional[int] = None) -> None:
+        """Grow the last column (ApiName) so the table fills the full terminal width."""
         try:
             table = self.query_one("#log-table", DataTable)
         except NoMatches:
@@ -1010,19 +1006,19 @@ class LogViewerApp(App):
         total = table_width if table_width is not None else table.size.width
         if total <= 0:
             # Layout not ready yet; try again on the next refresh.
-            self.call_after_refresh(self._stretch_preview_column)
+            self.call_after_refresh(self._stretch_last_column)
             return
-        preview_col = cols[-1]
+        last_col = cols[-1]
         # Reset to auto so its own render width doesn't inflate the "used" total
         # before we recompute against every other column's measured width.
-        preview_col.auto_width = True
+        last_col.auto_width = True
         pad = table.cell_padding * 2
         used = sum(col.get_render_width(table) for col in cols[:-1])
         used += table._row_label_column_width
         # Leave a column for a possible vertical scrollbar.
         avail_content = total - used - pad - 1
-        preview_col.auto_width = False
-        preview_col.width = max(12, avail_content)
+        last_col.auto_width = False
+        last_col.width = max(12, avail_content)
         table._require_update_dimensions = True
         table.refresh()
 
