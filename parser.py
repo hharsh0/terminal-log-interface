@@ -90,67 +90,12 @@ def index_entries(filepath: str, progress_callback: Optional[Callable[[int, int]
                 if end_pos == -1:
                     break
                 end_pos += 6  # len('</log>')
-                byte_length = end_pos - pos
-
-                # Only materialise a bounded head of the entry for parsing.
-                head = mm[pos: pos + (byte_length if byte_length < HEAD_WINDOW else HEAD_WINDOW)]
 
                 # Efficient incremental line counting between entries.
                 line_number += mm[last_pos:pos].count(b'\n')
                 last_pos = pos
 
-                # Opening <log ...> tag attributes (realm / at / lifespan).
-                gt = head.find(b'>')
-                tag = head[:gt].decode('utf-8', errors='ignore') if gt != -1 else ""
-                realm = timestamp = lifespan = ""
-                m = _REALM_RE.search(tag)
-                if m:
-                    realm = m.group(1)
-                m = _AT_RE.search(tag)
-                if m:
-                    timestamp = m.group(1)
-                m = _LIFESPAN_RE.search(tag)
-                if m:
-                    lifespan = m.group(1)
-                realm_short = realm.rsplit('.', 1)[-1] if realm else ""
-
-                # First child tag is the log type (info/warn/commit/error/...).
-                m = _TYPE_RE.search(head)
-                log_type = m.group(1).decode('utf-8').lower() if m else "info"
-
-                # Txn manager and API name.
-                m = _TXNMGR_RE.search(head)
-                txn_manager = m.group(1).decode('utf-8', errors='ignore') if m else None
-
-                api_name = None
-                m = _APINAME_RE.search(head)
-                if m:
-                    api_name = m.group(1).decode('utf-8', errors='ignore')
-                else:
-                    m = _API_EQ_RE.search(head)
-                    if m:
-                        api_name = m.group(1).decode('utf-8', errors='ignore')
-                    else:
-                        m = _API_PATH_RE.search(head)
-                        if m:
-                            api_name = m.group(1).decode('utf-8', errors='ignore')
-
-                preview = _build_preview(head[:PREVIEW_WINDOW])
-
-                entries.append(LogEntry(
-                    index=index,
-                    line_number=line_number,
-                    timestamp=timestamp,
-                    realm=realm,
-                    realm_short=realm_short,
-                    log_type=log_type,
-                    lifespan=lifespan,
-                    txn_manager=txn_manager,
-                    api_name=api_name,
-                    preview=preview,
-                    byte_offset=pos,
-                    byte_length=byte_length,
-                ))
+                entries.append(_parse_entry(mm, pos, end_pos, index, line_number))
 
                 index += 1
                 pos = end_pos
@@ -162,6 +107,117 @@ def index_entries(filepath: str, progress_callback: Optional[Callable[[int, int]
                 progress_callback(file_size, file_size)
 
     return entries
+
+
+def _parse_entry(mm, pos: int, end_pos: int, index: int, line_number: int) -> LogEntry:
+    """Build a LogEntry for the chunk mm[pos:end_pos] (a complete <log>..</log>)."""
+    byte_length = end_pos - pos
+    # Only materialise a bounded head of the entry for parsing.
+    head = mm[pos: pos + (byte_length if byte_length < HEAD_WINDOW else HEAD_WINDOW)]
+
+    # Opening <log ...> tag attributes (realm / at / lifespan).
+    gt = head.find(b'>')
+    tag = head[:gt].decode('utf-8', errors='ignore') if gt != -1 else ""
+    realm = timestamp = lifespan = ""
+    m = _REALM_RE.search(tag)
+    if m:
+        realm = m.group(1)
+    m = _AT_RE.search(tag)
+    if m:
+        timestamp = m.group(1)
+    m = _LIFESPAN_RE.search(tag)
+    if m:
+        lifespan = m.group(1)
+    realm_short = realm.rsplit('.', 1)[-1] if realm else ""
+
+    # First child tag is the log type (info/warn/commit/error/...).
+    m = _TYPE_RE.search(head)
+    log_type = m.group(1).decode('utf-8').lower() if m else "info"
+
+    # Txn manager and API name.
+    m = _TXNMGR_RE.search(head)
+    txn_manager = m.group(1).decode('utf-8', errors='ignore') if m else None
+
+    api_name = None
+    m = _APINAME_RE.search(head)
+    if m:
+        api_name = m.group(1).decode('utf-8', errors='ignore')
+    else:
+        m = _API_EQ_RE.search(head)
+        if m:
+            api_name = m.group(1).decode('utf-8', errors='ignore')
+        else:
+            m = _API_PATH_RE.search(head)
+            if m:
+                api_name = m.group(1).decode('utf-8', errors='ignore')
+
+    preview = _build_preview(head[:PREVIEW_WINDOW])
+
+    return LogEntry(
+        index=index,
+        line_number=line_number,
+        timestamp=timestamp,
+        realm=realm,
+        realm_short=realm_short,
+        log_type=log_type,
+        lifespan=lifespan,
+        txn_manager=txn_manager,
+        api_name=api_name,
+        preview=preview,
+        byte_offset=pos,
+        byte_length=byte_length,
+    )
+
+
+def index_incremental(filepath: str, start_offset: int, start_index: int, start_line: int):
+    """Index only the complete entries appended after ``start_offset``.
+
+    Used for live "follow" mode. Stops at the first incomplete (still-being-
+    written) entry so it is picked up on a later poll.
+
+    Returns ``(entries, next_offset, next_index, next_line)`` where ``next_*``
+    are the values to feed back into the next call. ``start_line`` is the line
+    number at ``start_offset``.
+    """
+    file_size = os.path.getsize(filepath)
+    if start_offset >= file_size:
+        return [], start_offset, start_index, start_line
+
+    entries: List[LogEntry] = []
+    with open(filepath, 'rb') as f:
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            find = mm.find
+            pos = start_offset
+            index = start_index
+            line_number = start_line
+            last_pos = start_offset
+            next_offset = start_offset
+
+            while True:
+                pos = find(b'<log', pos)
+                if pos == -1:
+                    break
+                next_char = mm[pos + 4: pos + 5]
+                if next_char not in (b' ', b'>', b'/'):
+                    pos += 4
+                    continue
+                end_pos = find(b'</log>', pos)
+                if end_pos == -1:
+                    break  # entry not fully written yet; leave it for next poll
+                end_pos += 6
+
+                line_number += mm[last_pos:pos].count(b'\n')
+                last_pos = pos
+
+                entries.append(_parse_entry(mm, pos, end_pos, index, line_number))
+                index += 1
+                pos = end_pos
+                next_offset = end_pos
+
+            # Line number at next_offset, for the next call's start_line.
+            next_line = line_number + mm[last_pos:next_offset].count(b'\n')
+
+    return entries, next_offset, index, next_line
 
 
 def read_entry_body(filepath: str, entry: LogEntry) -> str:

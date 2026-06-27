@@ -46,6 +46,7 @@ from rich.text import Text
 from parser import (
     LogEntry,
     index_entries,
+    index_incremental,
     read_entry_body,
 )
 from formatter import format_entry
@@ -99,6 +100,7 @@ HELP_TEXT = """\
 |  PgUp/PgDn  Page up / Page down                      |
 |  g          Jump to first entry                       |
 |  G          Jump to last entry                        |
+|  F          Follow live (tail -f appended entries)    |
 |  t          Jump to timestamp                         |
 |                                                      |
 |  VIEWS                                               |
@@ -831,6 +833,7 @@ class LogViewerApp(App):
         Binding("N", "prev_match", "Prev (N)", show=False),
         Binding("g", "go_first", "First (g)", show=False),
         Binding("G", "go_last", "Last (G)", show=False),
+        Binding("F", "toggle_follow", "Follow live (F)"),
         Binding("t", "jump_timestamp", "Go to time (t)"),
         Binding("m", "bookmark", "Bookmark (m)", show=False),
         Binding("apostrophe", "next_bookmark", "Next bookmark (')", show=False),
@@ -861,6 +864,12 @@ class LogViewerApp(App):
         self.current_match_idx: int = -1
         self.bookmarks: set[int] = set()  # entry indices
         self._pending_cursor_row: Optional[int] = None
+        self._populating: bool = False
+        # Live "follow" mode state.
+        self.follow_mode: bool = False
+        self._tail_offset: int = 0      # byte offset to resume scanning from
+        self._tail_index: int = 0       # next entry index
+        self._tail_line: int = 1        # line number at _tail_offset
         self.SUB_TITLE = f"{self.filename} ({self.file_size_str})"
 
     def compose(self) -> ComposeResult:
@@ -938,35 +947,53 @@ class LogViewerApp(App):
 
         table = self.query_one("#log-table", DataTable)
         table.display = True
+        self._init_tail_state()
         self._populate_table()
         self._update_status()
+        # Poll the file for appended entries so live logs show up automatically.
+        self.set_interval(1.0, self._poll_file)
+
+    def _init_tail_state(self) -> None:
+        """Set the resume point for incremental indexing after the full load."""
+        if self.all_entries:
+            last = self.all_entries[-1]
+            self._tail_offset = last.byte_offset + last.byte_length
+            body = read_entry_body(self.filepath, last)
+            self._tail_line = last.line_number + body.count("\n")
+        else:
+            self._tail_offset = 0
+            self._tail_line = 1
+        self._tail_index = len(self.all_entries)
+
+    def _make_row(self, entry: LogEntry):
+        """Build the (cells, row_key) tuple for one entry."""
+        style = TYPE_STYLES.get(entry.log_type, "white")
+        is_bookmarked = entry.index in self.bookmarks
+        is_matched = entry.index in self.search_match_set
+        bookmark_marker = ">> " if is_bookmarked else ""
+        row_style = f"{style} bold reverse" if is_matched else style
+        cells = [
+            Text(f"{bookmark_marker}{entry.index}", style=row_style),
+            Text(entry.timestamp[11:] if len(entry.timestamp) > 11 else entry.timestamp, style=row_style),
+            Text(entry.log_type.upper(), style=row_style),
+            Text(entry.lifespan or "--", style=row_style),
+            Text(entry.txn_manager or "--", style="bold cyan" if entry.txn_manager else row_style),
+            Text(entry.api_name or "--", style="bold white" if entry.api_name else row_style),
+        ]
+        return cells, str(entry.index)
 
     @work(exclusive=True)
     async def _populate_table(self) -> None:
         """Fill the DataTable with current filtered entries in batches."""
         table = self.query_one("#log-table", DataTable)
+        self._populating = True
         table.clear()
 
         batch_size = 1000
         row_batch = []
 
-        for idx, entry in enumerate(self.filtered_entries):
-            style = TYPE_STYLES.get(entry.log_type, "white")
-            is_bookmarked = entry.index in self.bookmarks
-            is_matched = entry.index in self.search_match_set
-
-            bookmark_marker = ">> " if is_bookmarked else ""
-            row_style = f"{style} bold reverse" if is_matched else style
-
-            row = [
-                Text(f"{bookmark_marker}{entry.index}", style=row_style),
-                Text(entry.timestamp[11:] if len(entry.timestamp) > 11 else entry.timestamp, style=row_style),
-                Text(entry.log_type.upper(), style=row_style),
-                Text(entry.lifespan or "--", style=row_style),
-                Text(entry.txn_manager or "--", style="bold cyan" if entry.txn_manager else row_style),
-                Text(entry.api_name or "--", style="bold white" if entry.api_name else row_style),
-            ]
-            row_batch.append((row, str(entry.index)))
+        for entry in self.filtered_entries:
+            row_batch.append(self._make_row(entry))
 
             if len(row_batch) >= batch_size:
                 for r, key in row_batch:
@@ -978,6 +1005,7 @@ class LogViewerApp(App):
             for r, key in row_batch:
                 table.add_row(*r, key=key)
 
+        self._populating = False
         self.filtered_count = len(self.filtered_entries)
         # Stretch after the next refresh, once content widths have been measured.
         self.call_after_refresh(self._stretch_last_column)
@@ -993,6 +1021,9 @@ class LogViewerApp(App):
     def _update_status(self) -> None:
         """Update the status bar."""
         parts = [f"{self.filtered_count:,}/{self.entry_count:,} entries"]
+
+        if self.follow_mode:
+            parts.append("LIVE: following (F)")
 
         if self.search_query:
             mode = "regex" if self.is_regex else "text"
@@ -1118,6 +1149,117 @@ class LogViewerApp(App):
                 self.current_match_idx = 0
         else:
             self.current_match_idx = -1
+
+    # ─── Live follow (tail -f) ────────────────────────────────────────────
+
+    def _current_filter_predicate(self):
+        """Build a single-entry filter predicate from the current panel values."""
+        enabled_types = {"info", "commit", "abort", "warn", "error", "exception"}
+        realm = api = time_from = time_to = ""
+        try:
+            enabled_types = {
+                lt for lt in ["info", "commit", "abort", "warn", "error", "exception"]
+                if self.query_one(f"#filter-{lt}", Checkbox).value
+            }
+            realm = self.query_one("#filter-realm", Input).value.strip().lower()
+            api = self.query_one("#filter-api", Input).value.strip().lower()
+            time_from = self.query_one("#filter-time-from", Input).value.strip()
+            time_to = self.query_one("#filter-time-to", Input).value.strip()
+        except NoMatches:
+            pass
+        all_types = len(enabled_types) >= 6
+
+        def predicate(e: LogEntry) -> bool:
+            if not all_types and e.log_type not in enabled_types:
+                return False
+            if realm and realm not in e.realm.lower():
+                return False
+            if api and api not in (e.api_name or "").lower():
+                return False
+            if time_from or time_to:
+                ts = e.timestamp[11:19] if len(e.timestamp) > 18 else ""
+                if time_from and ts < time_from:
+                    return False
+                if time_to and ts > time_to:
+                    return False
+            return True
+
+        return predicate
+
+    def _entry_matches_search(self, entry: LogEntry) -> bool:
+        """Test a single entry's body against the active search query."""
+        if not self.search_query:
+            return False
+        body = read_entry_body(self.filepath, entry)
+        try:
+            if self.is_regex:
+                return re.search(self.search_query, body, re.IGNORECASE) is not None
+            return self.search_query.lower() in body.lower()
+        except re.error:
+            return False
+
+    def _poll_file(self) -> None:
+        """Pick up entries appended since the last poll and add them live."""
+        if self.is_loading or self._populating:
+            return
+        try:
+            size = os.path.getsize(self.filepath)
+        except OSError:
+            return
+        if size <= self._tail_offset:
+            return
+
+        try:
+            new_entries, next_off, next_idx, next_line = index_incremental(
+                self.filepath, self._tail_offset, self._tail_index, self._tail_line
+            )
+        except Exception:
+            return
+
+        self._tail_offset = next_off
+        self._tail_index = next_idx
+        self._tail_line = next_line
+        if not new_entries:
+            return
+
+        self.all_entries.extend(new_entries)
+        self.entry_count = len(self.all_entries)
+
+        predicate = self._current_filter_predicate()
+        search_active = bool(self.search_query)
+        table = self.query_one("#log-table", DataTable)
+        added = 0
+        for e in new_entries:
+            if search_active and self._entry_matches_search(e):
+                self.search_match_set.add(e.index)
+            if predicate(e):
+                self.filtered_entries.append(e)
+                cells, key = self._make_row(e)
+                table.add_row(*cells, key=key)
+                if e.index in self.search_match_set:
+                    self.search_matches.append(len(self.filtered_entries) - 1)
+                added += 1
+
+        if added:
+            self.filtered_count = len(self.filtered_entries)
+            self.call_after_refresh(self._stretch_last_column)
+            if self.follow_mode:
+                table.move_cursor(row=table.row_count - 1)
+                table.scroll_end(animate=False)
+
+        self._update_status()
+
+    def action_toggle_follow(self) -> None:
+        self.follow_mode = not self.follow_mode
+        if self.follow_mode:
+            table = self.query_one("#log-table", DataTable)
+            if table.row_count > 0:
+                table.move_cursor(row=table.row_count - 1)
+                table.scroll_end(animate=False)
+            self.notify("Live follow ON — new entries auto-scroll into view")
+        else:
+            self.notify("Live follow OFF")
+        self._update_status()
 
     def _stretch_last_column(self, table_width: Optional[int] = None) -> None:
         """Grow the last column (ApiName) so the table fills the full terminal width."""
