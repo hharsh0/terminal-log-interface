@@ -103,6 +103,7 @@ HELP_TEXT = """\
 
 [b]FILTER[/b]
   f                       Open / close the filter panel
+  Esc                     Close the filter panel
   c                       Clear all filters
   (filter by type, realm, API name and time range)
 
@@ -851,7 +852,7 @@ class LogViewerApp(App):
         Binding("e", "export", "Export (e)", show=False),
         Binding("c", "clear_filters", "Clear filters (c)", show=False),
         Binding("ctrl+r", "toggle_regex", "Toggle Regex (Ctrl+R)", show=False),
-        Binding("escape", "stop_follow", "Stop follow", show=False),
+        Binding("escape", "escape", "Close panel / stop follow", show=False),
         Binding("Q", "quit_or_unfollow", "Quit (Q)"),
     ]
 
@@ -1276,8 +1277,13 @@ class LogViewerApp(App):
             if self.follow_mode else "Live follow OFF"
         )
 
-    def action_stop_follow(self) -> None:
-        """Esc: leave follow mode (no-op otherwise)."""
+    def action_escape(self) -> None:
+        """Esc: close the filter panel if open, else leave follow mode."""
+        panel = self.query_one("#filter-panel", FilterPanel)
+        if panel.has_class("visible"):
+            panel.remove_class("visible")
+            self.query_one("#log-table", DataTable).focus()
+            return
         if self.follow_mode:
             self._set_follow(False)
             self.notify("Live follow OFF")
