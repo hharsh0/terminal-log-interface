@@ -21,9 +21,12 @@ from typing import Optional
 from textual import work, events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.containers import Container, Horizontal, Vertical
 from textual.css.query import NoMatches
+from textual.geometry import Size
 from textual.screen import ModalScreen, Screen
+from textual.scroll_view import ScrollView
+from textual.strip import Strip
 from textual.widgets import (
     DataTable,
     Footer,
@@ -34,19 +37,18 @@ from textual.widgets import (
     Switch,
     Checkbox,
     ProgressBar,
-    RichLog,
 )
 from textual.message import Message
 from textual.reactive import reactive
 
 from rich.text import Text
-from rich.syntax import Syntax
 
 from parser import (
     LogEntry,
     index_entries,
     read_entry_body,
 )
+from formatter import format_entry
 
 
 # ─── Color scheme for log types ───────────────────────────────────────────────
@@ -103,7 +105,8 @@ HELP_TEXT = """\
 |  -----                                               |
 |  Enter      Open detail view for selected entry       |
 |  Escape/q   Close detail view / Go back               |
-|  In detail: / search, n/N next/prev, e export entry   |
+|  In detail: r toggle pretty/raw, / search, n/N,       |
+|             e export entry                            |
 |                                                      |
 |  SEARCH                                              |
 |  ------                                              |
@@ -161,6 +164,123 @@ class HelpScreen(ModalScreen[None]):
             yield Static(HELP_TEXT)
 
 
+# ─── Detail body viewer ───────────────────────────────────────────────────────
+
+# Highlight rules applied per visible line (compiled once).
+_HL_COMMENT = re.compile(r'(<!--.*?-->)')
+_HL_TAG = re.compile(r'(</?[a-zA-Z0-9_\-:]+)')
+_HL_ATTR = re.compile(r'([a-zA-Z0-9_\-:]+="[^"]*")')
+_HL_CLOSE = re.compile(r'(/?>)')
+_HL_JSONKEY = re.compile(r'("[^"]+"\s*:)')
+_HL_STEP = re.compile(r'(\([a-zA-Z0-9 _\-]+=>\))')           # jPOS "(step =>)" markers
+_HL_CONST = re.compile(r'(o\.j\.q\.Constants\.\w+:|LOGEVT:|ApiName\b)')
+
+
+class LogView(ScrollView):
+    """A line-virtualized viewer for a single (possibly huge) log entry.
+
+    Only the visible lines are highlighted and rendered, so opening a 500 KB
+    entry is instant regardless of its size.
+    """
+
+    COMPONENT_CLASSES = {"logview--linenum"}
+
+    BINDINGS = [
+        Binding("j", "scroll_down", "Down", show=False),
+        Binding("k", "scroll_up", "Up", show=False),
+        Binding("g", "scroll_home", "Top", show=False),
+        Binding("G", "scroll_end", "Bottom", show=False),
+    ]
+
+    # Cap line width: a single raw line can be hundreds of KB, but anything past
+    # this is unreadable anyway (that is what "pretty" view is for) and bounds the
+    # work per line. Also caps the horizontal scroll extent.
+    _RENDER_WIDTH = 4000
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._lines: list[str] = []
+        self._highlight_query: str = ""
+        self._current_match_line: int = -1
+        self._strip_cache: dict[int, Strip] = {}
+
+    def set_lines(self, lines: list[str]) -> None:
+        self._lines = lines
+        self._strip_cache.clear()
+        widest = min(max((len(l) for l in lines), default=0) + 8, self._RENDER_WIDTH)
+        self.virtual_size = Size(widest, len(lines))
+        self.scroll_to(x=0, y=0, animate=False)
+        self.refresh()
+
+    def set_highlight(self, query: str, current_match_line: int) -> None:
+        self._highlight_query = query
+        self._current_match_line = current_match_line
+        self._strip_cache.clear()       # highlighting changed; drop cached strips
+        self.refresh()
+
+    def _highlight_line(self, idx: int, line: str) -> Text:
+        text = Text(f"{idx + 1:5} │ ", style="dim white", no_wrap=True, overflow="ignore")
+        body = Text(line, no_wrap=True, overflow="ignore")
+        body.highlight_regex(_HL_COMMENT, style="italic green")
+        body.highlight_regex(_HL_CONST, style="bold magenta")
+        body.highlight_regex(_HL_STEP, style="bold blue")
+        body.highlight_regex(_HL_JSONKEY, style="cyan")
+        body.highlight_regex(_HL_TAG, style="bold cyan")
+        body.highlight_regex(_HL_ATTR, style="yellow")
+        body.highlight_regex(_HL_CLOSE, style="bold cyan")
+        if self._highlight_query:
+            style = "bold white on red" if idx == self._current_match_line else "bold black on yellow"
+            try:
+                body.highlight_regex(re.compile(re.escape(self._highlight_query), re.IGNORECASE), style=style)
+            except re.error:
+                pass
+        text.append_text(body)
+        return text
+
+    def _line_strip(self, idx: int) -> Strip:
+        """Full (uncropped) strip for one line, cached and built lazily."""
+        strip = self._strip_cache.get(idx)
+        if strip is None:
+            line = self._lines[idx][: self._RENDER_WIDTH]
+            text = self._highlight_line(idx, line)
+            # Render at the line's own width (not the cap) so short lines are
+            # cheap — only the rare giant raw line approaches _RENDER_WIDTH.
+            width = min(len(line) + 8, self._RENDER_WIDTH)
+            options = self.app.console.options.update(width=max(width, 1), height=1)
+            rendered = self.app.console.render_lines(text, options, pad=False)
+            strip = Strip(rendered[0]) if rendered else Strip.blank(0)
+            self._strip_cache[idx] = strip
+        return strip
+
+    def render_line(self, y: int) -> Strip:
+        scroll_x, scroll_y = self.scroll_offset
+        idx = scroll_y + y
+        width = self.size.width
+        if idx < 0 or idx >= len(self._lines):
+            return Strip.blank(width)
+        # Crop the cached full-line strip to the visible horizontal window.
+        return self._line_strip(idx).crop(scroll_x, scroll_x + width).adjust_cell_length(width)
+
+    # Instant (non-animated) scrolling — snappier for a log pager.
+    def action_scroll_down(self) -> None:
+        self.scroll_down(animate=False)
+
+    def action_scroll_up(self) -> None:
+        self.scroll_up(animate=False)
+
+    def action_page_down(self) -> None:
+        self.scroll_page_down(animate=False)
+
+    def action_page_up(self) -> None:
+        self.scroll_page_up(animate=False)
+
+    def action_scroll_home(self) -> None:
+        self.scroll_home(animate=False)
+
+    def action_scroll_end(self) -> None:
+        self.scroll_end(animate=False)
+
+
 # ─── Detail Screen ────────────────────────────────────────────────────────────
 
 class DetailScreen(ModalScreen[None]):
@@ -173,6 +293,7 @@ class DetailScreen(ModalScreen[None]):
         Binding("n", "next_match", "Next Match"),
         Binding("N", "prev_match", "Prev Match"),
         Binding("e", "export_entry", "Export"),
+        Binding("r", "toggle_view", "Raw/Pretty"),
     ]
 
     DEFAULT_CSS = """
@@ -237,62 +358,63 @@ class DetailScreen(ModalScreen[None]):
         self.search_query = ""
         self.match_indices = []
         self.current_match_idx = -1
+        self.view_mode = "pretty"               # "pretty" (reflowed) or "raw"
+        self.raw_body = read_entry_body(filepath, entry)
+        self.display_body = format_entry(self.raw_body)
 
-    def compose(self) -> ComposeResult:
+    def _build_header(self) -> str:
         e = self.entry
         badge = TYPE_BADGES.get(e.log_type, e.log_type[:3].upper())
         style_name = TYPE_STYLES.get(e.log_type, "white")
+        mode = "PRETTY" if self.view_mode == "pretty" else "RAW"
         header_text = (
             f"[{style_name}]{badge} {e.log_type.upper()}[/]  "
             f"| {e.timestamp}  | {e.realm}  | {e.lifespan or '--'}  | Line {e.line_number}"
+            f"  | View: [b]{mode}[/] (r)"
         )
         if e.txn_manager:
             header_text += f"\nTxnMgr: {e.txn_manager}  | API: {e.api_name or '--'}"
+        return header_text
+
+    def compose(self) -> ComposeResult:
         with Vertical():
-            yield Static(header_text, id="detail-header", markup=True)
-            with VerticalScroll(id="detail-body"):
-                yield Static(id="detail-code", expand=True)
+            yield Static(self._build_header(), id="detail-header", markup=True)
+            yield LogView(id="detail-body")
             with Horizontal(id="detail-search-bar"):
                 yield Static("/", id="detail-search-prompt")
                 yield Input(placeholder="", id="detail-search-input")
                 yield Static("", id="detail-search-info")
 
     def on_mount(self) -> None:
-        self.highlight_body()
+        self._load_lines()
         # Focus the text body viewport by default so bindings work instantly
-        self.query_one("#detail-body", VerticalScroll).focus()
+        self.query_one("#detail-body", LogView).focus()
 
-    def highlight_body(self) -> None:
-        body = read_entry_body(self.filepath, self.entry)
-        text = self.get_highlighted_body(body, self.search_query)
-        self.query_one("#detail-code", Static).update(text)
+    @property
+    def body_text(self) -> str:
+        """The text currently being displayed (depends on the view mode)."""
+        return self.display_body if self.view_mode == "pretty" else self.raw_body
 
-    def get_highlighted_body(self, body: str, query: str = "") -> Text:
-        lines = body.splitlines()
-        text = Text()
-        for idx, line in enumerate(lines, 1):
-            line_num_str = f"{idx:4} │ "
-            text.append(line_num_str, style="dim white")
-            
-            line_text = Text(line)
-            # Basic XML highlighting rules
-            line_text.highlight_regex(r'(<!--.*?-->)', "italic green")
-            line_text.highlight_regex(r'(</?[a-zA-Z0-9_\-:]+)', "bold cyan")
-            line_text.highlight_regex(r'([a-zA-Z0-9_\-:]+="[^"]*")', "yellow")
-            line_text.highlight_regex(r'(/?>)', "bold cyan")
-            
-            if query:
-                is_current = (
-                    self.match_indices and 
-                    0 <= self.current_match_idx < len(self.match_indices) and 
-                    (idx - 1) == self.match_indices[self.current_match_idx]
-                )
-                style = "bold white on red" if is_current else "bold black on yellow"
-                line_text.highlight_regex(re.compile(re.escape(query), re.IGNORECASE), style)
-                
-            text.append(line_text)
-            text.append("\n")
-        return text
+    def _load_lines(self) -> None:
+        """Push the current view's lines into the viewer and re-apply highlight."""
+        lv = self.query_one("#detail-body", LogView)
+        lv.set_lines(self.body_text.splitlines())
+        self._apply_highlight()
+
+    def _apply_highlight(self) -> None:
+        lv = self.query_one("#detail-body", LogView)
+        current_line = -1
+        if self.match_indices and 0 <= self.current_match_idx < len(self.match_indices):
+            current_line = self.match_indices[self.current_match_idx]
+        lv.set_highlight(self.search_query, current_line)
+
+    def action_toggle_view(self) -> None:
+        self.view_mode = "raw" if self.view_mode == "pretty" else "pretty"
+        self.query_one("#detail-header", Static).update(self._build_header())
+        # Line numbers differ between views, so reload lines and recompute matches.
+        self._load_lines()
+        if self.search_query:
+            self.perform_search(scroll=True)
 
     def action_handle_escape(self) -> None:
         search_bar = self.query_one("#detail-search-bar", Horizontal)
@@ -302,7 +424,7 @@ class DetailScreen(ModalScreen[None]):
             self.query_one("#detail-search-input", Input).value = ""
             self.search_query = ""
             self.perform_search(scroll=False)
-            self.query_one("#detail-body", VerticalScroll).focus()
+            self.query_one("#detail-body", LogView).focus()
         else:
             # If search is closed but we have active search highlights, clear them first (like vim :nohl)
             if self.search_query:
@@ -335,12 +457,11 @@ class DetailScreen(ModalScreen[None]):
             if self.match_indices:
                 self.current_match_idx = 0
                 self.scroll_to_match()
-                self.highlight_body()
-            self.query_one("#detail-body", VerticalScroll).focus()
+                self._apply_highlight()
+            self.query_one("#detail-body", LogView).focus()
 
     def perform_search(self, scroll: bool = True) -> None:
-        body = read_entry_body(self.filepath, self.entry)
-        lines = body.splitlines()
+        lines = self.body_text.splitlines()
         self.match_indices = []
         if self.search_query:
             query_lower = self.search_query.lower()
@@ -357,14 +478,14 @@ class DetailScreen(ModalScreen[None]):
                 self.current_match_idx = -1
         else:
             self.current_match_idx = -1
-            
-        self.highlight_body()
+
+        self._apply_highlight()
         self.update_search_info()
 
     def scroll_to_match(self) -> None:
         if self.match_indices and 0 <= self.current_match_idx < len(self.match_indices):
             line_idx = self.match_indices[self.current_match_idx]
-            body_container = self.query_one("#detail-body", VerticalScroll)
+            body_container = self.query_one("#detail-body", LogView)
             body_container.scroll_to(y=max(0, line_idx - 5), animate=False)
 
     def update_search_info(self) -> None:
@@ -382,21 +503,26 @@ class DetailScreen(ModalScreen[None]):
         if self.match_indices:
             self.current_match_idx = (self.current_match_idx + 1) % len(self.match_indices)
             self.scroll_to_match()
-            self.highlight_body()
+            self._apply_highlight()
             self.update_search_info()
 
     def action_prev_match(self) -> None:
         if self.match_indices:
             self.current_match_idx = (self.current_match_idx - 1) % len(self.match_indices)
             self.scroll_to_match()
-            self.highlight_body()
+            self._apply_highlight()
             self.update_search_info()
 
     def action_export_entry(self) -> None:
-        """Export the currently open log entry to a path chosen by the user."""
+        """Export the currently open log entry to a path chosen by the user.
+
+        Exports whatever is on screen: the reflowed text in pretty view, or the
+        verbatim original in raw view.
+        """
         e = self.entry
         default_name = f"log_entry_{e.index}.xml"
         default_path = os.path.join(os.path.dirname(self.filepath) or ".", default_name)
+        body = self.body_text
 
         def on_result(dest: str) -> None:
             if not dest:
@@ -409,7 +535,6 @@ class DetailScreen(ModalScreen[None]):
                 parent = os.path.dirname(dest)
                 if parent and not os.path.exists(parent):
                     os.makedirs(parent, exist_ok=True)
-                body = read_entry_body(self.filepath, self.entry)
                 with open(dest, "w", encoding="utf-8") as f:
                     f.write(body)
                     if not body.endswith("\n"):
@@ -419,7 +544,7 @@ class DetailScreen(ModalScreen[None]):
                 self.app.notify(f"Export failed: {exc}", severity="error")
 
         self.app.push_screen(
-            ExportPathScreen(default_path, title="Export this log entry"),
+            ExportPathScreen(default_path, title=f"Export this entry ({self.view_mode})"),
             callback=on_result,
         )
 
