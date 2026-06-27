@@ -21,7 +21,7 @@ from typing import Optional
 from textual import work, events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.geometry import Size
 from textual.screen import ModalScreen, Screen
@@ -89,49 +89,44 @@ def _fmt_size(size_bytes):
 # ─── Help Screen ──────────────────────────────────────────────────────────────
 
 HELP_TEXT = """\
-+======================================================+
-|              jPOS Log Viewer -- Help                  |
-+======================================================+
-|                                                      |
-|  NAVIGATION                                          |
-|  ---------                                           |
-|  Up/k       Move up                                  |
-|  Down/j     Move down                                |
-|  PgUp/PgDn  Page up / Page down                      |
-|  g          Jump to first entry                       |
-|  G          Jump to last entry                        |
-|  F          Follow live (tail -f appended entries)    |
-|  t          Jump to timestamp                         |
-|                                                      |
-|  VIEWS                                               |
-|  -----                                               |
-|  Enter      Open detail view for selected entry       |
-|  Escape/q   Close detail view / Go back               |
-|  In detail: r toggle pretty/raw, / search, n/N,       |
-|             e export entry                            |
-|                                                      |
-|  SEARCH                                              |
-|  ------                                              |
-|  /          Open search bar (Enter to run)            |
-|  n          Next match (matches stay highlighted)     |
-|  N          Previous match                            |
-|  Ctrl+R     Toggle regex search                       |
-|                                                      |
-|  FILTER                                              |
-|  ------                                              |
-|  f          Open/close filter panel                   |
-|  c          Clear all filters                         |
-|                                                      |
-|  ACTIONS                                             |
-|  -------                                             |
-|  m          Bookmark/unbookmark current entry          |
-|  '          Jump to next bookmark                     |
-|  y          Copy current entry to clipboard            |
-|  e          Export entries to a chosen path            |
-|  ?          Toggle this help screen                   |
-|  Q          Quit                                      |
-|                                                      |
-+======================================================+
+[b]DASHBOARD — navigation[/b]
+  j / k  or  Down / Up    Move down / up
+  PgDn / PgUp             Page down / up
+  g / G                   Jump to first / last entry
+  Enter                   Open the selected entry (detail view)
+  t                       Jump to a timestamp
+
+[b]SEARCH[/b]  (full text, across the whole file)
+  /                       Open search bar (type, then Enter to run)
+  n / N                   Next / previous match
+  Ctrl+R                  Toggle regex / plain-text mode
+
+[b]FILTER[/b]
+  f                       Open / close the filter panel
+  c                       Clear all filters
+  (filter by type, realm, API name and time range)
+
+[b]LIVE FOLLOW[/b]  (tail -f — new entries appear automatically)
+  F                       Follow: jump to tail and auto-scroll
+  Esc                     Stop following
+  Q                       Stop following, or quit if not following
+
+[b]ACTIONS[/b]
+  m                       Bookmark / unbookmark current entry
+  '                       Jump to next bookmark
+  y                       Copy current entry to clipboard
+  e                       Export entries to a chosen path
+  ?                       Toggle this help
+  Q                       Quit
+
+[b]DETAIL VIEW[/b]  (when an entry is open)
+  r                       Toggle pretty (reflowed XML/JSON) / raw
+  /   n / N               Search within the entry
+  e                       Export this entry to a chosen path
+  j k  g G  PgUp PgDn     Scroll
+  Esc / q                 Back to the list
+
+[dim]Press Esc, q or ? to close this help[/dim]\
 """
 
 
@@ -148,12 +143,25 @@ class HelpScreen(ModalScreen[None]):
     HelpScreen {
         align: center middle;
     }
-    HelpScreen > Container {
-        width: 62;
-        height: 46;
+    HelpScreen > Vertical {
+        width: 72;
+        max-width: 95%;
+        height: auto;
+        max-height: 95%;
         background: $surface;
         border: heavy $accent;
         padding: 1 2;
+    }
+    HelpScreen #help-title {
+        width: 100%;
+        text-align: center;
+        text-style: bold;
+        color: $accent;
+        margin-bottom: 1;
+    }
+    HelpScreen #help-body {
+        width: 100%;
+        height: auto;
     }
     HelpScreen Static {
         width: 100%;
@@ -162,8 +170,10 @@ class HelpScreen(ModalScreen[None]):
     """
 
     def compose(self) -> ComposeResult:
-        with Container():
-            yield Static(HELP_TEXT)
+        with Vertical():
+            yield Static("jPOS Log Viewer — Keyboard Shortcuts", id="help-title")
+            with VerticalScroll(id="help-body"):
+                yield Static(HELP_TEXT, markup=True)
 
 
 # ─── Detail body viewer ───────────────────────────────────────────────────────
@@ -841,7 +851,8 @@ class LogViewerApp(App):
         Binding("e", "export", "Export (e)", show=False),
         Binding("c", "clear_filters", "Clear filters (c)", show=False),
         Binding("ctrl+r", "toggle_regex", "Toggle Regex (Ctrl+R)", show=False),
-        Binding("Q", "quit", "Quit (Q)"),
+        Binding("escape", "stop_follow", "Stop follow", show=False),
+        Binding("Q", "quit_or_unfollow", "Quit (Q)"),
     ]
 
     # Reactive state
@@ -1249,17 +1260,35 @@ class LogViewerApp(App):
 
         self._update_status()
 
-    def action_toggle_follow(self) -> None:
-        self.follow_mode = not self.follow_mode
-        if self.follow_mode:
+    def _set_follow(self, on: bool) -> None:
+        self.follow_mode = on
+        if on:
             table = self.query_one("#log-table", DataTable)
             if table.row_count > 0:
                 table.move_cursor(row=table.row_count - 1)
                 table.scroll_end(animate=False)
-            self.notify("Live follow ON — new entries auto-scroll into view")
-        else:
-            self.notify("Live follow OFF")
         self._update_status()
+
+    def action_toggle_follow(self) -> None:
+        self._set_follow(not self.follow_mode)
+        self.notify(
+            "Live follow ON — new entries auto-scroll into view"
+            if self.follow_mode else "Live follow OFF"
+        )
+
+    def action_stop_follow(self) -> None:
+        """Esc: leave follow mode (no-op otherwise)."""
+        if self.follow_mode:
+            self._set_follow(False)
+            self.notify("Live follow OFF")
+
+    def action_quit_or_unfollow(self) -> None:
+        """Q: stop following first; quit only when not following."""
+        if self.follow_mode:
+            self._set_follow(False)
+            self.notify("Live follow OFF — press Q again to quit")
+        else:
+            self.exit()
 
     def _stretch_last_column(self, table_width: Optional[int] = None) -> None:
         """Grow the last column (ApiName) so the table fills the full terminal width."""
