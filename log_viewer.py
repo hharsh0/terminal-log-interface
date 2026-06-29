@@ -115,7 +115,6 @@ HELP_TEXT = """\
   Status checkboxes       Show / hide each log level
   API name contains       e.g. RESPHBT, LISTACCOUNT
   Transaction ID contains e.g. MABSRE8d39...
-  Response code contains  e.g. 00BR  (find failed transactions)
   Time range              From / To as HH:MM:SS
   c                       Clear all filters
 
@@ -795,15 +794,14 @@ class FilterPanel(Container):
         text-style: bold;
         margin-top: 1;
     }
-    FilterPanel .filter-hint {
-        color: $text-muted;
-        margin-bottom: 1;
-    }
     FilterPanel Checkbox {
         height: 1;
         border: none;
         padding: 0;
         background: transparent;
+    }
+    FilterPanel Checkbox:focus {
+        border: none;
     }
     FilterPanel Input {
         margin-top: 0;
@@ -812,7 +810,6 @@ class FilterPanel(Container):
 
     def compose(self) -> ComposeResult:
         yield Static("Filters", classes="filter-title")
-        yield Static("Enter applies  -  c clears  -  Esc closes", classes="filter-hint")
 
         yield Static("Status", classes="filter-section")
         for lt in ["info", "commit", "abort", "warn", "error", "exception"]:
@@ -823,9 +820,6 @@ class FilterPanel(Container):
 
         yield Static("Transaction ID contains", classes="filter-section")
         yield Input(placeholder="e.g. MABSRE8d39...", id="filter-txnid")
-
-        yield Static("Response code (RC) contains", classes="filter-section")
-        yield Input(placeholder="e.g. 00BR", id="filter-rc")
 
         yield Static("Time range (HH:MM:SS)", classes="filter-section")
         yield Input(placeholder="From", id="filter-time-from")
@@ -1110,12 +1104,22 @@ class LogViewerApp(App):
             self._tail_line = 1
         self._tail_index = len(self.all_entries)
 
-    @staticmethod
-    def _short_rc(rc: Optional[str]) -> str:
-        """Compact response code for the table, e.g. 'BIG.rc.00BR' -> '00BR'."""
+    # Width of the RC column's content area (must match the add_column width).
+    _RC_COL_WIDTH = 8
+
+    @classmethod
+    def _short_rc(cls, rc: Optional[str]) -> str:
+        """Compact response code for the table, e.g. 'BIG.rc.00BR' -> '00BR'.
+
+        If the value still doesn't fit the column, truncate with an ellipsis so
+        it's clear the displayed code is incomplete.
+        """
         if not rc:
             return "--"
-        return rc.rsplit(".", 1)[-1][:8]
+        tail = rc.rsplit(".", 1)[-1]
+        if len(tail) > cls._RC_COL_WIDTH:
+            return tail[: cls._RC_COL_WIDTH - 1] + "…"
+        return tail
 
     def _make_row(self, entry: LogEntry):
         """Build the (cells, row_key) tuple for one entry."""
@@ -1216,7 +1220,7 @@ class LogViewerApp(App):
             if disabled_types:
                 parts.append(f"hiding: {','.join(disabled_types)}")
 
-            for fid, label in (("filter-api", "api"), ("filter-txnid", "txnid"), ("filter-rc", "rc")):
+            for fid, label in (("filter-api", "api"), ("filter-txnid", "txnid")):
                 val = self.query_one(f"#{fid}", Input).value.strip()
                 if val:
                     parts.append(f"{label}~{val}")
@@ -1264,7 +1268,7 @@ class LogViewerApp(App):
     def _current_filter_predicate(self):
         """Build a single-entry filter predicate from the current panel values."""
         enabled_types = {"info", "commit", "abort", "warn", "error", "exception"}
-        api = txnid = rc = time_from = time_to = ""
+        api = txnid = time_from = time_to = ""
         try:
             enabled_types = {
                 lt for lt in ["info", "commit", "abort", "warn", "error", "exception"]
@@ -1272,7 +1276,6 @@ class LogViewerApp(App):
             }
             api = self.query_one("#filter-api", Input).value.strip().lower()
             txnid = self.query_one("#filter-txnid", Input).value.strip().lower()
-            rc = self.query_one("#filter-rc", Input).value.strip().lower()
             time_from = self.query_one("#filter-time-from", Input).value.strip()
             time_to = self.query_one("#filter-time-to", Input).value.strip()
         except NoMatches:
@@ -1285,8 +1288,6 @@ class LogViewerApp(App):
             if api and api not in (e.api_name or "").lower():
                 return False
             if txnid and txnid not in (e.txn_id or "").lower():
-                return False
-            if rc and rc not in (e.rc or "").lower():
                 return False
             if time_from or time_to:
                 ts = e.timestamp[11:19] if len(e.timestamp) > 18 else ""
@@ -1633,7 +1634,7 @@ class LogViewerApp(App):
         try:
             for lt in ["info", "commit", "abort", "warn", "error", "exception"]:
                 self.query_one(f"#filter-{lt}", Checkbox).value = True
-            for fid in ("filter-api", "filter-txnid", "filter-rc",
+            for fid in ("filter-api", "filter-txnid",
                         "filter-time-from", "filter-time-to"):
                 self.query_one(f"#{fid}", Input).value = ""
         except NoMatches:
