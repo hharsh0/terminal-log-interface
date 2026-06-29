@@ -21,6 +21,9 @@ dist/
 # Archives / bundles
 *.zip
 
+# Local testing tool (not shipped)
+simulator.py
+
 # Claude Code local settings
 .claude/settings.local.json
 
