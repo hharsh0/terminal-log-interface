@@ -37,7 +37,9 @@ from textual.widgets import (
     Switch,
     Checkbox,
     ProgressBar,
+    OptionList,
 )
+from textual.widgets.option_list import Option
 from textual.message import Message
 from textual.reactive import reactive
 
@@ -89,23 +91,36 @@ def _fmt_size(size_bytes):
 # ─── Help Screen ──────────────────────────────────────────────────────────────
 
 HELP_TEXT = """\
-[b]DASHBOARD — navigation[/b]
-  j / k  or  Down / Up    Move down / up
+[b]NAVIGATION[/b]
+  j / k   or  Down / Up   Move down / up
   PgDn / PgUp             Page down / up
   g / G                   Jump to first / last entry
   Enter                   Open the selected entry (detail view)
   t                       Jump to a timestamp
+
+[b]COLUMNS[/b]
+  #         entry number ( >> marks a bookmark )
+  Status    log level: INFO / COMMIT / ABORT / WARN / ERROR / EXCEPTION
+  RC        response code on failed (abort/error) transactions
+  Lifespan  how long the transaction took
+  TxnMgr    jPOS transaction manager
+  ApiName   UPI API name
 
 [b]SEARCH[/b]  (full text, across the whole file)
   /                       Open search bar (type, then Enter to run)
   n / N                   Next / previous match
   Ctrl+R                  Toggle regex / plain-text mode
 
-[b]FILTER[/b]
-  f                       Open / close the filter panel
-  Esc                     Close the filter panel
+[b]FILTER[/b]   (f opens the panel; Enter applies, Esc closes)
+  Status checkboxes       Show / hide each log level
+  API name contains       e.g. RESPHBT, LISTACCOUNT
+  Transaction ID contains e.g. MABSRE8d39...
+  Time range              From / To as HH:MM:SS
   c                       Clear all filters
-  (filter by type, realm, API name and time range)
+
+[b]FILES[/b]  (open a folder to browse all its .log files)
+  o                       Open the file picker
+  ] / \\[                   Next / previous file in the folder
 
 [b]LIVE FOLLOW[/b]  (tail -f — new entries appear automatically)
   F                       Follow: jump to tail and auto-scroll
@@ -116,7 +131,7 @@ HELP_TEXT = """\
   m                       Bookmark / unbookmark current entry
   '                       Jump to next bookmark
   y                       Copy current entry to clipboard
-  e                       Export entries to a chosen path
+  e                       Export filtered entries to a chosen path
   ?                       Toggle this help
   Q                       Quit
 
@@ -398,8 +413,16 @@ class DetailScreen(ModalScreen[None]):
             f"| {e.timestamp}  | {e.realm}  | {e.lifespan or '--'}  | Line {e.line_number}"
             f"  | View: [b]{mode}[/] (r)"
         )
+        line2 = []
         if e.txn_manager:
-            header_text += f"\nTxnMgr: {e.txn_manager}  | API: {e.api_name or '--'}"
+            line2.append(f"TxnMgr: {e.txn_manager}")
+        line2.append(f"API: {e.api_name or '--'}")
+        if e.txn_id:
+            line2.append(f"TxnID: {e.txn_id}")
+        if line2:
+            header_text += "\n" + "  | ".join(line2)
+        if e.rc or e.extrc:
+            header_text += f"\n[bold red]RC: {e.rc or '--'}  | EXTRC: {e.extrc or '--'}[/]"
         return header_text
 
     def compose(self) -> ComposeResult:
@@ -639,6 +662,74 @@ class ExportPathScreen(ModalScreen[str]):
         self.dismiss("")
 
 
+# ─── File Picker Screen ──────────────────────────────────────────────────────
+
+class FilePickerScreen(ModalScreen[Optional[str]]):
+    """Pick a log file from the current folder to open."""
+
+    BINDINGS = [
+        Binding("escape", "dismiss_none", "Cancel"),
+    ]
+
+    DEFAULT_CSS = """
+    FilePickerScreen {
+        align: center middle;
+    }
+    FilePickerScreen > Vertical {
+        width: 80;
+        max-width: 95%;
+        height: auto;
+        max-height: 80%;
+        background: $surface;
+        border: heavy $accent;
+        padding: 1 2;
+    }
+    FilePickerScreen .title {
+        text-style: bold;
+        color: $accent;
+        margin-bottom: 1;
+    }
+    FilePickerScreen OptionList {
+        height: auto;
+        max-height: 24;
+        border: none;
+        background: $surface;
+    }
+    """
+
+    def __init__(self, files: list[str], current: str) -> None:
+        super().__init__()
+        self.files = files
+        self.current = current
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(f"Open log file  ({len(self.files)} in folder)", classes="title")
+            options = []
+            for path in self.files:
+                try:
+                    size = _fmt_size(os.path.getsize(path))
+                except OSError:
+                    size = "?"
+                marker = "> " if os.path.abspath(path) == os.path.abspath(self.current) else "  "
+                options.append(Option(f"{marker}{os.path.basename(path):<48} {size:>10}", id=path))
+            yield OptionList(*options, id="file-list")
+
+    def on_mount(self) -> None:
+        ol = self.query_one("#file-list", OptionList)
+        ol.focus()
+        for i, path in enumerate(self.files):
+            if os.path.abspath(path) == os.path.abspath(self.current):
+                ol.highlighted = i
+                break
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option.id)
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)
+
+
 # ─── Timestamp Jump Screen ───────────────────────────────────────────────────
 
 class TimestampJumpScreen(ModalScreen[str]):
@@ -681,13 +772,14 @@ class FilterPanel(Container):
 
     DEFAULT_CSS = """
     FilterPanel {
-        width: 38;
+        width: 42;
         height: 100%;
         background: $surface;
         border-left: heavy $accent;
         padding: 1 2;
         dock: right;
         display: none;
+        overflow-y: auto;
     }
     FilterPanel.visible {
         display: block;
@@ -698,10 +790,18 @@ class FilterPanel(Container):
         margin-bottom: 1;
     }
     FilterPanel .filter-section {
-        margin-bottom: 1;
-    }
-    FilterPanel Label {
+        color: $text-muted;
+        text-style: bold;
         margin-top: 1;
+    }
+    FilterPanel Checkbox {
+        height: 1;
+        border: none;
+        padding: 0;
+        background: transparent;
+    }
+    FilterPanel Checkbox:focus {
+        border: none;
     }
     FilterPanel Input {
         margin-top: 0;
@@ -710,20 +810,20 @@ class FilterPanel(Container):
 
     def compose(self) -> ComposeResult:
         yield Static("Filters", classes="filter-title")
-        yield Static("--- Log Type ---", classes="filter-section")
+
+        yield Static("Status", classes="filter-section")
         for lt in ["info", "commit", "abort", "warn", "error", "exception"]:
             yield Checkbox(lt.upper(), value=True, id=f"filter-{lt}")
-        yield Static("--- Realm ---", classes="filter-section")
-        yield Label("Contains:")
-        yield Input(placeholder="e.g. TransactionManager", id="filter-realm")
-        yield Static("--- API Name ---", classes="filter-section")
-        yield Label("Contains:")
-        yield Input(placeholder="e.g. RESPHBT or APP_GENERATE", id="filter-api")
-        yield Static("--- Time Range ---", classes="filter-section")
-        yield Label("From:")
-        yield Input(placeholder="HH:MM:SS", id="filter-time-from")
-        yield Label("To:")
-        yield Input(placeholder="HH:MM:SS", id="filter-time-to")
+
+        yield Static("API name contains", classes="filter-section")
+        yield Input(placeholder="e.g. RESPHBT, LISTACCOUNT", id="filter-api")
+
+        yield Static("Transaction ID contains", classes="filter-section")
+        yield Input(placeholder="e.g. MABSRE8d39...", id="filter-txnid")
+
+        yield Static("Time range (HH:MM:SS)", classes="filter-section")
+        yield Input(placeholder="From", id="filter-time-from")
+        yield Input(placeholder="To", id="filter-time-to")
 
 
 # ─── Widgets ─────────────────────────────────────────────────────────────────
@@ -869,6 +969,9 @@ class LogViewerApp(App):
         Binding("e", "export", "Export (e)", show=False),
         Binding("c", "clear_filters", "Clear filters (c)", show=False),
         Binding("ctrl+r", "toggle_regex", "Toggle Regex (Ctrl+R)", show=False),
+        Binding("o", "open_files", "Open file (o)"),
+        Binding("right_square_bracket", "next_file", "Next file (])", show=False),
+        Binding("left_square_bracket", "prev_file", "Prev file ([)", show=False),
         Binding("escape", "escape", "Close panel / stop follow", show=False),
         Binding("Q", "quit_or_unfollow", "Quit (Q)"),
     ]
@@ -881,11 +984,16 @@ class LogViewerApp(App):
     search_query = reactive("")
     is_regex = reactive(False)
 
-    def __init__(self, filepath: str) -> None:
+    def __init__(self, filepath: str, files: Optional[list[str]] = None) -> None:
         super().__init__()
-        self.filepath = filepath
-        self.filename = os.path.basename(filepath)
-        self.file_size_str = _fmt_size(os.path.getsize(filepath))
+        self.filepath = os.path.abspath(filepath)
+        self.filename = os.path.basename(self.filepath)
+        self.file_size_str = _fmt_size(os.path.getsize(self.filepath))
+        # All log files we can switch between (the folder's *.log files).
+        self.files = [os.path.abspath(f) for f in (files or [filepath])]
+        if self.filepath not in self.files:
+            self.files.insert(0, self.filepath)
+        self.file_index = self.files.index(self.filepath)
         self.all_entries: list[LogEntry] = []
         self.filtered_entries: list[LogEntry] = []
         self.search_matches: list[int] = []  # indices into filtered_entries
@@ -927,13 +1035,17 @@ class LogViewerApp(App):
     def on_mount(self) -> None:
         table = self.query_one("#log-table", DataTable)
         # Fixed widths for the metadata columns keep the layout stable as rows
-        # stream in; only Preview flexes to fill the remaining terminal width.
+        # stream in; only the last column flexes to fill the terminal width.
         table.add_column("#", width=7)
         table.add_column("Timestamp", width=12)
-        table.add_column("Type", width=9)
+        table.add_column("Status", width=9)
+        table.add_column("RC", width=8)
         table.add_column("Lifespan", width=8)
         table.add_column("TxnMgr", width=18)
         table.add_column("ApiName", width=20)
+        # Poll the file for appended entries so live logs show up automatically.
+        # Set once here (survives file switches); _poll_file no-ops while loading.
+        self.set_interval(1.0, self._poll_file)
         self._load_entries()
 
     @work(thread=True)
@@ -979,8 +1091,6 @@ class LogViewerApp(App):
         self._init_tail_state()
         self._populate_table()
         self._update_status()
-        # Poll the file for appended entries so live logs show up automatically.
-        self.set_interval(1.0, self._poll_file)
 
     def _init_tail_state(self) -> None:
         """Set the resume point for incremental indexing after the full load."""
@@ -994,6 +1104,23 @@ class LogViewerApp(App):
             self._tail_line = 1
         self._tail_index = len(self.all_entries)
 
+    # Width of the RC column's content area (must match the add_column width).
+    _RC_COL_WIDTH = 8
+
+    @classmethod
+    def _short_rc(cls, rc: Optional[str]) -> str:
+        """Compact response code for the table, e.g. 'BIG.rc.00BR' -> '00BR'.
+
+        If the value still doesn't fit the column, truncate with an ellipsis so
+        it's clear the displayed code is incomplete.
+        """
+        if not rc:
+            return "--"
+        tail = rc.rsplit(".", 1)[-1]
+        if len(tail) > cls._RC_COL_WIDTH:
+            return tail[: cls._RC_COL_WIDTH - 1] + "…"
+        return tail
+
     def _make_row(self, entry: LogEntry):
         """Build the (cells, row_key) tuple for one entry."""
         style = TYPE_STYLES.get(entry.log_type, "white")
@@ -1001,10 +1128,13 @@ class LogViewerApp(App):
         is_matched = entry.index in self.search_match_set
         bookmark_marker = ">> " if is_bookmarked else ""
         row_style = f"{style} bold reverse" if is_matched else style
+        rc_text = self._short_rc(entry.rc)
+        rc_style = "bold red" if entry.rc else row_style
         cells = [
             Text(f"{bookmark_marker}{entry.index}", style=row_style),
             Text(entry.timestamp[11:] if len(entry.timestamp) > 11 else entry.timestamp, style=row_style),
             Text(entry.log_type.upper(), style=row_style),
+            Text(rc_text, style=rc_style),
             Text(entry.lifespan or "--", style=row_style),
             Text(entry.txn_manager or "--", style="bold cyan" if entry.txn_manager else row_style),
             Text(entry.api_name or "--", style="bold white" if entry.api_name else row_style),
@@ -1090,15 +1220,10 @@ class LogViewerApp(App):
             if disabled_types:
                 parts.append(f"hiding: {','.join(disabled_types)}")
 
-            # Realm filter
-            realm_input = self.query_one("#filter-realm", Input)
-            if realm_input.value:
-                parts.append(f"realm~{realm_input.value}")
-
-            # API name filter
-            api_input = self.query_one("#filter-api", Input)
-            if api_input.value:
-                parts.append(f"api~{api_input.value}")
+            for fid, label in (("filter-api", "api"), ("filter-txnid", "txnid")):
+                val = self.query_one(f"#{fid}", Input).value.strip()
+                if val:
+                    parts.append(f"{label}~{val}")
 
             # Time filters
             time_from = self.query_one("#filter-time-from", Input).value
@@ -1117,49 +1242,8 @@ class LogViewerApp(App):
         if self.is_loading:
             return
 
-        filtered = self.all_entries
-
-        try:
-            # Type filter
-            enabled_types = set()
-            for lt in ["info", "commit", "abort", "warn", "error", "exception"]:
-                cb = self.query_one(f"#filter-{lt}", Checkbox)
-                if cb.value:
-                    enabled_types.add(lt)
-            if len(enabled_types) < 6:
-                filtered = [e for e in filtered if e.log_type in enabled_types]
-
-            # Realm filter
-            realm_filter = self.query_one("#filter-realm", Input).value.strip()
-            if realm_filter:
-                realm_lower = realm_filter.lower()
-                filtered = [e for e in filtered if realm_lower in e.realm.lower()]
-
-            # API name filter
-            api_filter = self.query_one("#filter-api", Input).value.strip()
-            if api_filter:
-                api_lower = api_filter.lower()
-                filtered = [e for e in filtered if api_lower in e.api_name.lower()]
-
-            # Time range filter
-            time_from = self.query_one("#filter-time-from", Input).value.strip()
-            time_to = self.query_one("#filter-time-to", Input).value.strip()
-
-            if time_from or time_to:
-                new_filtered = []
-                for e in filtered:
-                    ts_time = e.timestamp[11:19] if len(e.timestamp) > 18 else ""
-                    if time_from and ts_time < time_from:
-                        continue
-                    if time_to and ts_time > time_to:
-                        continue
-                    new_filtered.append(e)
-                filtered = new_filtered
-
-        except NoMatches:
-            pass
-
-        self.filtered_entries = filtered
+        predicate = self._current_filter_predicate()
+        self.filtered_entries = [e for e in self.all_entries if predicate(e)]
         # Search highlights matching rows in place (it does not hide non-matches),
         # so recompute which visible rows are matches after filtering.
         self._recompute_search_rows()
@@ -1184,14 +1268,14 @@ class LogViewerApp(App):
     def _current_filter_predicate(self):
         """Build a single-entry filter predicate from the current panel values."""
         enabled_types = {"info", "commit", "abort", "warn", "error", "exception"}
-        realm = api = time_from = time_to = ""
+        api = txnid = time_from = time_to = ""
         try:
             enabled_types = {
                 lt for lt in ["info", "commit", "abort", "warn", "error", "exception"]
                 if self.query_one(f"#filter-{lt}", Checkbox).value
             }
-            realm = self.query_one("#filter-realm", Input).value.strip().lower()
             api = self.query_one("#filter-api", Input).value.strip().lower()
+            txnid = self.query_one("#filter-txnid", Input).value.strip().lower()
             time_from = self.query_one("#filter-time-from", Input).value.strip()
             time_to = self.query_one("#filter-time-to", Input).value.strip()
         except NoMatches:
@@ -1201,9 +1285,9 @@ class LogViewerApp(App):
         def predicate(e: LogEntry) -> bool:
             if not all_types and e.log_type not in enabled_types:
                 return False
-            if realm and realm not in e.realm.lower():
-                return False
             if api and api not in (e.api_name or "").lower():
+                return False
+            if txnid and txnid not in (e.txn_id or "").lower():
                 return False
             if time_from or time_to:
                 ts = e.timestamp[11:19] if len(e.timestamp) > 18 else ""
@@ -1313,6 +1397,69 @@ class LogViewerApp(App):
         else:
             self.exit()
 
+    # ─── File switching ───────────────────────────────────────────────────
+
+    def action_open_files(self) -> None:
+        if len(self.files) <= 1:
+            self.notify("No other log files in this folder", severity="warning")
+            return
+
+        def on_pick(path: Optional[str]) -> None:
+            if path:
+                self._switch_file(path)
+
+        self.push_screen(FilePickerScreen(self.files, self.filepath), callback=on_pick)
+
+    def action_next_file(self) -> None:
+        if len(self.files) > 1:
+            self._switch_file(self.files[(self.file_index + 1) % len(self.files)])
+
+    def action_prev_file(self) -> None:
+        if len(self.files) > 1:
+            self._switch_file(self.files[(self.file_index - 1) % len(self.files)])
+
+    def _switch_file(self, path: str) -> None:
+        """Load a different log file, resetting all per-file state."""
+        path = os.path.abspath(path)
+        if path == self.filepath or not os.path.exists(path):
+            return
+
+        self.filepath = path
+        self.filename = os.path.basename(path)
+        self.file_size_str = _fmt_size(os.path.getsize(path))
+        if path in self.files:
+            self.file_index = self.files.index(path)
+        self.sub_title = f"{self.filename} ({self.file_size_str})"
+
+        # Reset per-file state.
+        self.all_entries = []
+        self.filtered_entries = []
+        self.search_query = ""
+        self.search_matches = []
+        self.search_match_set = set()
+        self.current_match_idx = -1
+        self.bookmarks = set()
+        self._set_follow(False)
+        self._tail_offset = 0
+        self._tail_index = 0
+        self._tail_line = 1
+
+        try:
+            self.query_one("#search-info", Static).update("")
+            search_bar = self.query_one("#search-bar", Horizontal)
+            search_bar.remove_class("visible")
+        except NoMatches:
+            pass
+
+        table = self.query_one("#log-table", DataTable)
+        table.clear()
+        table.display = False
+        self.query_one("#loading-container", Container).display = True
+        self.query_one("#loading-label", Static).update(f"Loading {self.filename}...")
+        self.is_loading = True
+        self.notify(f"Opening {self.filename}")
+        self._load_entries()
+
     def _stretch_last_column(self, table_width: Optional[int] = None) -> None:
         """Grow the last column (ApiName) so the table fills the full terminal width."""
         try:
@@ -1366,7 +1513,7 @@ class LogViewerApp(App):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "search-input":
             self._do_search(event.value)
-        elif event.input.id in ("filter-realm", "filter-api", "filter-time-from", "filter-time-to"):
+        elif event.input.id and event.input.id.startswith("filter-"):
             self._apply_filters()
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
@@ -1487,10 +1634,9 @@ class LogViewerApp(App):
         try:
             for lt in ["info", "commit", "abort", "warn", "error", "exception"]:
                 self.query_one(f"#filter-{lt}", Checkbox).value = True
-            self.query_one("#filter-realm", Input).value = ""
-            self.query_one("#filter-api", Input).value = ""
-            self.query_one("#filter-time-from", Input).value = ""
-            self.query_one("#filter-time-to", Input).value = ""
+            for fid in ("filter-api", "filter-txnid",
+                        "filter-time-from", "filter-time-to"):
+                self.query_one(f"#{fid}", Input).value = ""
         except NoMatches:
             pass
         self._apply_filters()
@@ -1708,31 +1854,51 @@ class LogViewerApp(App):
 
 # ─── Entry Point ──────────────────────────────────────────────────────────────
 
-def find_log_file() -> Optional[str]:
-    """Find a .log file in the current directory."""
-    log_files = glob.glob("*.log")
-    if log_files:
-        # Prefer the largest one
-        log_files.sort(key=lambda f: os.path.getsize(f), reverse=True)
-        return log_files[0]
-    return None
+def list_log_files(folder: str) -> list[str]:
+    """All .log files directly inside a folder, largest first."""
+    files = glob.glob(os.path.join(folder, "*.log"))
+    files.sort(key=lambda f: os.path.getsize(f), reverse=True)
+    return [os.path.abspath(f) for f in files]
+
+
+def resolve_target(arg: Optional[str]):
+    """Resolve the CLI argument into (filepath_to_open, [all switchable files]).
+
+    - a directory: open the largest .log in it, switch among all in it
+    - a file:      open it, switch among the .log files in its folder
+    - nothing:     use the current directory
+    """
+    if arg and os.path.isdir(arg):
+        files = list_log_files(arg)
+        return (files[0] if files else None), files
+
+    if arg:
+        filepath = os.path.abspath(arg)
+        folder = os.path.dirname(filepath) or "."
+        files = list_log_files(folder)
+        if filepath not in files:
+            files.insert(0, filepath)
+        return filepath, files
+
+    files = list_log_files(".")
+    return (files[0] if files else None), files
 
 
 def main():
-    if len(sys.argv) > 1:
-        filepath = sys.argv[1]
-    else:
-        filepath = find_log_file()
+    arg = sys.argv[1] if len(sys.argv) > 1 else None
+    filepath, files = resolve_target(arg)
 
     if not filepath or not os.path.exists(filepath):
-        print("Usage: python log_viewer.py <logfile.log>")
-        print("  or place a .log file in the current directory.")
+        print("Usage: python log_viewer.py <logfile.log | folder>")
+        print("  - pass a folder to browse all .log files inside it")
+        print("  - or place a .log file in the current directory.")
         sys.exit(1)
 
-    filepath = os.path.abspath(filepath)
     print(f"Opening: {filepath} ({_fmt_size(os.path.getsize(filepath))})")
+    if len(files) > 1:
+        print(f"  {len(files)} log files in folder — press 'o' to switch, ']' / '[' for next / prev")
 
-    app = LogViewerApp(filepath)
+    app = LogViewerApp(filepath, files)
     app.run()
 
 
