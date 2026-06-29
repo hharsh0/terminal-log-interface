@@ -7,8 +7,9 @@ from typing import Callable, List, Optional
 # each) don't dominate indexing time. The metadata we extract for the table
 # (type, txn manager, api name) and the short preview all live near the top of
 # an entry, so we only scan a head window instead of the whole body.
-HEAD_WINDOW = 16384      # bytes scanned for type / txnmgr / api name
+HEAD_WINDOW = 16384      # bytes scanned for type / txnmgr / api name / txn id
 PREVIEW_WINDOW = 2048    # bytes scanned to build the short preview
+TAIL_WINDOW = 12288      # bytes scanned from the end for RC / EXTRC (abort/error)
 
 # Compile every pattern once at import time — searching is the hot path.
 _REALM_RE = re.compile(r'realm="([^"]*)"')
@@ -20,12 +21,20 @@ _APINAME_RE = re.compile(rb'ApiName\s+([\w\.\-:]+)', re.IGNORECASE)
 _API_EQ_RE = re.compile(rb'\bapi=([\w\-]+)')
 _API_PATH_RE = re.compile(rb'/upi/([\w\-]+)/')
 _TAG_RE = re.compile(rb'<[^>]+>')
+# Transaction id: urn:txnid:XXX, <Txn id="XXX">, or txnId="XXX".
+_TXNID_URN_RE = re.compile(rb'urn:txnid:([A-Za-z0-9]{6,40})', re.IGNORECASE)
+_TXNID_TAG_RE = re.compile(rb'<Txn\b[^>]*\bid="([^"]{6,40})"')
+_TXNID_ATTR_RE = re.compile(rb'\btxnId="([^"]{6,40})"', re.IGNORECASE)
+# Response code / external response code as printed on abort/error entries.
+_RC_RE = re.compile(rb'(?m)^\s*RC:\s*([^\n\r]+?)\s*$')
+_EXTRC_RE = re.compile(rb'(?m)^\s*EXTRC:\s*([^\n\r]+?)\s*$')
 
 
 class LogEntry:
     def __init__(self, index: int, line_number: int, timestamp: str, realm: str, realm_short: str,
                  log_type: str, lifespan: str, txn_manager: Optional[str], api_name: Optional[str],
-                 preview: str, byte_offset: int, byte_length: int):
+                 preview: str, byte_offset: int, byte_length: int,
+                 txn_id: Optional[str] = None, rc: Optional[str] = None, extrc: Optional[str] = None):
         self.index = index
         self.line_number = line_number
         self.timestamp = timestamp
@@ -38,6 +47,9 @@ class LogEntry:
         self.preview = preview
         self.byte_offset = byte_offset
         self.byte_length = byte_length
+        self.txn_id = txn_id          # transaction id (for filtering / display)
+        self.rc = rc                  # response code (abort/error)
+        self.extrc = extrc            # external response code / reason
 
 
 def _build_preview(head: bytes) -> str:
@@ -151,6 +163,27 @@ def _parse_entry(mm, pos: int, end_pos: int, index: int, line_number: int) -> Lo
             if m:
                 api_name = m.group(1).decode('utf-8', errors='ignore')
 
+    # Transaction id (near the top of the entry).
+    txn_id = None
+    m = _TXNID_URN_RE.search(head) or _TXNID_TAG_RE.search(head) or _TXNID_ATTR_RE.search(head)
+    if m:
+        txn_id = m.group(1).decode('utf-8', errors='ignore')
+
+    # Response codes are printed near the END of failed transactions, so scan a
+    # tail window — but only for the entry types that carry them.
+    rc = extrc = None
+    if log_type in ("abort", "error", "exception"):
+        tail_start = end_pos - TAIL_WINDOW
+        if tail_start < pos:
+            tail_start = pos
+        tail = mm[tail_start:end_pos]
+        m = _RC_RE.search(tail)
+        if m:
+            rc = m.group(1).decode('utf-8', errors='ignore').strip()
+        m = _EXTRC_RE.search(tail)
+        if m:
+            extrc = m.group(1).decode('utf-8', errors='ignore').strip()
+
     preview = _build_preview(head[:PREVIEW_WINDOW])
 
     return LogEntry(
@@ -166,6 +199,9 @@ def _parse_entry(mm, pos: int, end_pos: int, index: int, line_number: int) -> Lo
         preview=preview,
         byte_offset=pos,
         byte_length=byte_length,
+        txn_id=txn_id,
+        rc=rc,
+        extrc=extrc,
     )
 
 
