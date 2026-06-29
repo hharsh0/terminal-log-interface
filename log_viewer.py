@@ -123,9 +123,15 @@ HELP_TEXT = """\
 [b]DETAIL VIEW[/b]  (when an entry is open)
   r                       Toggle pretty (reflowed XML/JSON) / raw
   /   n / N               Search within the entry
+  y                       Copy this entry to clipboard
   e                       Export this entry to a chosen path
   j k  g G  PgUp PgDn     Scroll
   Esc / q                 Back to the list
+
+[b]COPYING TEXT[/b]
+  y                       Copy the whole current / opened entry
+  Shift + drag            Select text with the terminal, then use the
+                          terminal's copy (e.g. Ctrl+Shift+C in Ghostty)
 
 [dim]Press Esc, q or ? to close this help[/dim]\
 """
@@ -196,6 +202,12 @@ class LogView(ScrollView):
     entry is instant regardless of its size.
     """
 
+    # App-level text selection can't map drag coordinates onto this virtualized
+    # widget (it ends up selecting everything), so it's disabled. Use the
+    # terminal's own selection (Shift+drag) to grab arbitrary text, or `y` to
+    # copy the whole entry.
+    ALLOW_SELECT = False
+
     COMPONENT_CLASSES = {"logview--linenum"}
 
     BINDINGS = [
@@ -258,7 +270,7 @@ class LogView(ScrollView):
             text = self._highlight_line(idx, line)
             # Render at the line's own width (not the cap) so short lines are
             # cheap — only the rare giant raw line approaches _RENDER_WIDTH.
-            width = min(len(line) + 8, self._RENDER_WIDTH)
+            width = min(len(text.plain), self._RENDER_WIDTH)
             options = self.app.console.options.update(width=max(width, 1), height=1)
             rendered = self.app.console.render_lines(text, options, pad=False)
             strip = Strip(rendered[0]) if rendered else Strip.blank(0)
@@ -306,6 +318,7 @@ class DetailScreen(ModalScreen[None]):
         Binding("n", "next_match", "Next Match"),
         Binding("N", "prev_match", "Prev Match"),
         Binding("e", "export_entry", "Export"),
+        Binding("y", "copy_entry", "Copy"),
         Binding("r", "toggle_view", "Raw/Pretty"),
     ]
 
@@ -525,6 +538,10 @@ class DetailScreen(ModalScreen[None]):
             self.scroll_to_match()
             self._apply_highlight()
             self.update_search_info()
+
+    def action_copy_entry(self) -> None:
+        """Copy the open entry (current view) to the clipboard."""
+        self.app.copy_text(self.body_text, f"Copied entry #{self.entry.index} ({self.view_mode})")
 
     def action_export_entry(self) -> None:
         """Export the currently open log entry to a path chosen by the user.
@@ -1558,6 +1575,46 @@ class LogViewerApp(App):
         table.move_cursor(row=bookmarked_rows[0])
         self._update_status()
 
+    @staticmethod
+    def _os_clipboard_copy(text: str) -> bool:
+        """Try local OS clipboard tools (Wayland/X11/macOS). Returns True on success."""
+        import shutil
+        import subprocess
+        for cmd in (
+            ["wl-copy"],
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+            ["pbcopy"],
+        ):
+            if shutil.which(cmd[0]):
+                try:
+                    proc = subprocess.run(cmd, input=text.encode("utf-8"), timeout=5)
+                    if proc.returncode == 0:
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def copy_text(self, text: str, label: str = "Copied to clipboard") -> None:
+        """Copy text to the system clipboard via every mechanism available.
+
+        OSC 52 covers SSH and most modern terminals; local clipboard tools and
+        pyperclip cover the rest.
+        """
+        if not text:
+            return
+        try:
+            self.copy_to_clipboard(text)  # OSC 52 via the terminal
+        except Exception:
+            pass
+        if not self._os_clipboard_copy(text):
+            try:
+                import pyperclip
+                pyperclip.copy(text)
+            except Exception:
+                pass
+        self.notify(label)
+
     def action_copy_entry(self) -> None:
         table = self.query_one("#log-table", DataTable)
         if table.row_count == 0:
@@ -1566,21 +1623,7 @@ class LogViewerApp(App):
         if cursor_row < len(self.filtered_entries):
             entry = self.filtered_entries[cursor_row]
             raw = read_entry_body(self.filepath, entry)
-            try:
-                import pyperclip
-                pyperclip.copy(raw)
-                self.notify("Entry copied to clipboard!")
-            except ImportError:
-                # Fallback: use pbcopy on macOS
-                try:
-                    import subprocess
-                    process = subprocess.Popen(
-                        ['pbcopy'], stdin=subprocess.PIPE
-                    )
-                    process.communicate(raw.encode())
-                    self.notify("Entry copied to clipboard!")
-                except Exception as e:
-                    self.notify(f"Copy failed: {e}", severity="error")
+            self.copy_text(raw, f"Copied entry #{entry.index} to clipboard")
 
     def action_export(self) -> None:
         """Export the currently filtered entries to a path chosen by the user."""
