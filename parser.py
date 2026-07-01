@@ -26,8 +26,11 @@ _TXNID_URN_RE = re.compile(rb'urn:txnid:([A-Za-z0-9]{6,40})', re.IGNORECASE)
 _TXNID_TAG_RE = re.compile(rb'<Txn\b[^>]*\bid="([^"]{6,40})"')
 _TXNID_ATTR_RE = re.compile(rb'\btxnId="([^"]{6,40})"', re.IGNORECASE)
 # Response code / external response code as printed on abort/error entries.
-_RC_RE = re.compile(rb'(?m)^\s*RC:\s*([^\n\r]+?)\s*$')
-_EXTRC_RE = re.compile(rb'(?m)^\s*EXTRC:\s*([^\n\r]+?)\s*$')
+# Use [ \t] (not \s) around the value so an EMPTY "RC:" line can't let the
+# whitespace class swallow the newline and capture the next (potentially huge)
+# line as the value.
+_RC_RE = re.compile(rb'(?m)^[ \t]*RC:[ \t]*([^ \t\n\r][^\n\r]*?)[ \t]*$')
+_EXTRC_RE = re.compile(rb'(?m)^[ \t]*EXTRC:[ \t]*([^ \t\n\r][^\n\r]*?)[ \t]*$')
 
 
 class LogEntry:

@@ -47,6 +47,7 @@ from textual.message import Message
 from textual.reactive import reactive
 
 from rich.text import Text
+from rich.markup import escape as _escape_markup
 
 from parser import (
     LogEntry,
@@ -414,21 +415,28 @@ class DetailScreen(ModalScreen[None]):
         badge = TYPE_BADGES.get(e.log_type, e.log_type[:3].upper())
         style_name = TYPE_STYLES.get(e.log_type, "white")
         mode = "PRETTY" if self.view_mode == "pretty" else "RAW"
+
+        # The header is rendered with Rich markup, so any dynamic value that
+        # contains "[...]" (e.g. a JSON-ish payload) would be mis-parsed as a
+        # markup tag and could crash the renderer. Escape all entry-derived text.
+        def esc(value) -> str:
+            return _escape_markup(str(value)) if value else ""
+
         header_text = (
             f"[{style_name}]{badge} {e.log_type.upper()}[/]  "
-            f"| {e.timestamp}  | {e.realm}  | {e.lifespan or '--'}  | Line {e.line_number}"
+            f"| {esc(e.timestamp)}  | {esc(e.realm)}  | {esc(e.lifespan) or '--'}  | Line {e.line_number}"
             f"  | View: [b]{mode}[/] (r)"
         )
         line2 = []
         if e.txn_manager:
-            line2.append(f"TxnMgr: {e.txn_manager}")
-        line2.append(f"API: {e.api_name or '--'}")
+            line2.append(f"TxnMgr: {esc(e.txn_manager)}")
+        line2.append(f"API: {esc(e.api_name) or '--'}")
         if e.txn_id:
-            line2.append(f"TxnID: {e.txn_id}")
+            line2.append(f"TxnID: {esc(e.txn_id)}")
         if line2:
             header_text += "\n" + "  | ".join(line2)
         if e.rc or e.extrc:
-            header_text += f"\n[bold red]RC: {e.rc or '--'}  | EXTRC: {e.extrc or '--'}[/]"
+            header_text += f"\n[bold red]RC: {esc(e.rc) or '--'}  | EXTRC: {esc(e.extrc) or '--'}[/]"
         return header_text
 
     def compose(self) -> ComposeResult:
