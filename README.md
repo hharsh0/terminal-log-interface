@@ -1,6 +1,6 @@
 # jPOS Log Viewer
 
-A high-performance Terminal User Interface (TUI) for navigating, filtering, searching, and live-tailing large jPOS XML log files (DailyLogListener format).
+A high-performance Terminal User Interface (TUI) for navigating, filtering, searching, and live-tailing large jPOS XML log files (DailyLogListener format), including gzip-compressed (`.gz`) archives.
 
 It indexes huge logs in seconds using a memory-mapped scanner (no full load into memory), extracts per-entry metadata (status, response codes, transaction manager, API name, transaction id, lifespan), and renders everything in a fast, full-width terminal table.
 
@@ -13,16 +13,17 @@ It indexes huge logs in seconds using a memory-mapped scanner (no full load into
 source venv/bin/activate
 pip install -r requirements.txt
 
-python log_viewer.py <logfile.log | folder>
+python log_viewer.py <logfile.log | logfile.log.gz | folder>
 ```
 
 * **A specific file:** `python log_viewer.py path/to/app.log`
-* **A folder:** `python log_viewer.py path/to/logs/` — opens the **largest** `.log` directly inside the folder and lets you switch between all of them (`o`, `]`, `[`). *(Not recursive — only `.log` files directly in the folder.)*
+* **A compressed file:** `python log_viewer.py path/to/app.log.gz` — a `.gz` archive is transparently decompressed to a temp file (removed on exit) and read like any other log.
+* **A folder:** `python log_viewer.py path/to/logs/` — opens the **largest** `.log` / `.gz` directly inside the folder and lets you switch between all of them (`o`, `]`, `[`). *(Not recursive — only files directly in the folder.)*
 * **No argument:** scans the **current directory** and opens the largest `.log` it finds.
 
 ### Run the prebuilt executable
 ```bash
-./dist/log_viewer [logfile.log | folder]
+./dist/log_viewer [logfile.log | logfile.log.gz | folder]
 ```
 The same file / folder / no-argument behavior applies.
 
@@ -31,6 +32,7 @@ The same file / folder / no-argument behavior applies.
 ## Features
 
 * **Fast indexing** — memory-mapped (`mmap`) scanner indexes large logs in seconds without loading them fully into memory.
+* **Gzip support** — `.gz` archives are opened directly; they're decompressed to a temp file on load and cleaned up on exit.
 * **Full-width table** — uses the entire terminal width; the last column flexes to fill remaining space.
 * **Rich metadata columns** — entry number, timestamp, status (log level), response code, lifespan, transaction manager, and API name auto-extracted per entry.
 * **Response codes for failures** — `RC` column shows the response code on failed (`abort`/`error`/`exception`) transactions, truncated with `…` when too long to fit.
@@ -120,22 +122,6 @@ The same file / folder / no-argument behavior applies.
 | --- | --- |
 | `y` | Copy the whole current / opened entry to the system clipboard |
 | `Shift` + drag | Select text with the terminal, then use the terminal's own copy (e.g. `Ctrl+Shift+C` in Ghostty) |
-
----
-
-## Live Follow Testing (simulator)
-
-`simulator.py` replays real `<log>...</log>` entries from an existing log into an output file one at a time, so you can test live-follow mode against a file that is actively being written.
-
-```bash
-# terminal 1 — start writing a live log
-python simulator.py --fresh --retime --interval 0.7
-
-# terminal 2 — open the viewer and press F to follow
-python log_viewer.py live_demo.log
-```
-
-Useful options: `--src PATH` (source log), `--out PATH` (output, default `live_demo.log`), `--interval SEC`, `--jitter SEC`, `--count N`, `--loop`, `--fresh` (truncate + write fresh header), `--retime` (rewrite each entry's `at="..."` to now).
 
 ---
 

@@ -12,6 +12,9 @@ import sys
 import os
 import re
 import glob
+import gzip
+import shutil
+import tempfile
 import asyncio
 import bisect
 import mmap
@@ -392,10 +395,13 @@ class DetailScreen(ModalScreen[None]):
     }
     """
 
-    def __init__(self, entry: LogEntry, filepath: str) -> None:
+    def __init__(self, entry: LogEntry, filepath: str, export_dir: Optional[str] = None) -> None:
         super().__init__()
         self.entry = entry
         self.filepath = filepath
+        # Where "export this entry" defaults to. For a .gz source ``filepath`` is
+        # a temp file, so the caller passes the original file's folder here.
+        self.export_dir = export_dir or (os.path.dirname(filepath) or ".")
         self.search_query = ""
         self.match_indices = []
         self.current_match_idx = -1
@@ -574,7 +580,7 @@ class DetailScreen(ModalScreen[None]):
         """
         e = self.entry
         default_name = f"log_entry_{e.index}.xml"
-        default_path = os.path.join(os.path.dirname(self.filepath) or ".", default_name)
+        default_path = os.path.join(self.export_dir, default_name)
         body = self.body_text
 
         def on_result(dest: str) -> None:
@@ -986,14 +992,22 @@ class LogViewerApp(App):
 
     def __init__(self, filepath: str, files: Optional[list[str]] = None) -> None:
         super().__init__()
-        self.filepath = os.path.abspath(filepath)
-        self.filename = os.path.basename(self.filepath)
-        self.file_size_str = _fmt_size(os.path.getsize(self.filepath))
-        # All log files we can switch between (the folder's *.log files).
+        # ``source_path`` is what the user opened (may be a .gz); ``filepath`` is
+        # the actual readable file the indexer/reads use. For a plain .log they
+        # are the same; for a .gz we decompress to a temp file (see
+        # ``_resolve_readable``) and point ``filepath`` at that.
+        self.source_path = os.path.abspath(filepath)
+        self.filepath = self.source_path
+        self.filename = os.path.basename(self.source_path)
+        self.file_size_str = _fmt_size(os.path.getsize(self.source_path))
+        # Cache of source .gz -> decompressed temp file, and temp files to clean.
+        self._readable_cache: dict[str, str] = {}
+        self._temp_files: list[str] = []
+        # All log files we can switch between (the folder's *.log / *.gz files).
         self.files = [os.path.abspath(f) for f in (files or [filepath])]
-        if self.filepath not in self.files:
-            self.files.insert(0, self.filepath)
-        self.file_index = self.files.index(self.filepath)
+        if self.source_path not in self.files:
+            self.files.insert(0, self.source_path)
+        self.file_index = self.files.index(self.source_path)
         self.all_entries: list[LogEntry] = []
         self.filtered_entries: list[LogEntry] = []
         self.search_matches: list[int] = []  # indices into filtered_entries
@@ -1051,6 +1065,14 @@ class LogViewerApp(App):
     @work(thread=True)
     def _load_entries(self) -> None:
         """Load log entries in a background thread using mmap-based indexer."""
+        # A .gz source is decompressed to a temp file first (mmap needs a real,
+        # uncompressed file). This runs in the worker so the UI stays responsive.
+        try:
+            self.filepath = self._resolve_readable(self.source_path)
+        except OSError as exc:
+            self.call_from_thread(self._loading_failed, f"Could not read {self.filename}: {exc}")
+            return
+
         self.call_from_thread(self._update_loading_label, "Indexing log entries...")
 
         def on_progress(bytes_done: int, total: int) -> None:
@@ -1065,6 +1087,51 @@ class LogViewerApp(App):
         self.filtered_count = len(entries)
 
         self.call_from_thread(self._finish_loading)
+
+    def _resolve_readable(self, source: str) -> str:
+        """Return a real, uncompressed file path for ``source``.
+
+        Plain files are returned unchanged. A ``.gz`` file is decompressed once
+        into a temp file (cached, so switching back is instant) and that temp
+        path is returned. Raises OSError on read/decompress failure.
+        """
+        if not source.lower().endswith(".gz"):
+            return source
+        cached = self._readable_cache.get(source)
+        if cached and os.path.exists(cached):
+            return cached
+        self.call_from_thread(
+            self._update_loading_label, f"Decompressing {os.path.basename(source)}..."
+        )
+        fd, tmp = tempfile.mkstemp(prefix="logviewer-", suffix=".log")
+        try:
+            with gzip.open(source, "rb") as fin, os.fdopen(fd, "wb") as fout:
+                shutil.copyfileobj(fin, fout, length=1024 * 1024)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        self._readable_cache[source] = tmp
+        self._temp_files.append(tmp)
+        return tmp
+
+    def _loading_failed(self, message: str) -> None:
+        self.is_loading = False
+        try:
+            self.query_one("#loading-label", Static).update(message)
+        except NoMatches:
+            pass
+        self.notify(message, severity="error")
+
+    def on_unmount(self) -> None:
+        """Remove any temp files created while decompressing .gz sources."""
+        for tmp in self._temp_files:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     def _update_loading_label(self, text: str) -> None:
         try:
@@ -1408,7 +1475,7 @@ class LogViewerApp(App):
             if path:
                 self._switch_file(path)
 
-        self.push_screen(FilePickerScreen(self.files, self.filepath), callback=on_pick)
+        self.push_screen(FilePickerScreen(self.files, self.source_path), callback=on_pick)
 
     def action_next_file(self) -> None:
         if len(self.files) > 1:
@@ -1421,9 +1488,11 @@ class LogViewerApp(App):
     def _switch_file(self, path: str) -> None:
         """Load a different log file, resetting all per-file state."""
         path = os.path.abspath(path)
-        if path == self.filepath or not os.path.exists(path):
+        if path == self.source_path or not os.path.exists(path):
             return
 
+        # ``filepath`` is resolved (decompressed if needed) in the load worker.
+        self.source_path = path
         self.filepath = path
         self.filename = os.path.basename(path)
         self.file_size_str = _fmt_size(os.path.getsize(path))
@@ -1780,7 +1849,7 @@ class LogViewerApp(App):
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         default_name = f"exported_logs_{timestamp}.log"
         default_path = os.path.join(
-            os.path.dirname(self.filepath) or ".", default_name
+            os.path.dirname(self.source_path) or ".", default_name
         )
         count = len(self.filtered_entries)
 
@@ -1817,7 +1886,9 @@ class LogViewerApp(App):
         row_idx = event.cursor_row
         if row_idx < len(self.filtered_entries):
             entry = self.filtered_entries[row_idx]
-            self.push_screen(DetailScreen(entry, self.filepath))
+            self.push_screen(DetailScreen(
+                entry, self.filepath, export_dir=os.path.dirname(self.source_path) or "."
+            ))
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         """Update status bar when cursor moves."""
@@ -1855,10 +1926,12 @@ class LogViewerApp(App):
 # ─── Entry Point ──────────────────────────────────────────────────────────────
 
 def list_log_files(folder: str) -> list[str]:
-    """All .log files directly inside a folder, largest first."""
-    files = glob.glob(os.path.join(folder, "*.log"))
-    files.sort(key=lambda f: os.path.getsize(f), reverse=True)
-    return [os.path.abspath(f) for f in files]
+    """All .log / .log.gz / .gz files directly inside a folder, largest first."""
+    files = set()
+    for pattern in ("*.log", "*.log.gz", "*.gz"):
+        files.update(glob.glob(os.path.join(folder, pattern)))
+    ordered = sorted(files, key=lambda f: os.path.getsize(f), reverse=True)
+    return [os.path.abspath(f) for f in ordered]
 
 
 def resolve_target(arg: Optional[str]):
@@ -1889,8 +1962,9 @@ def main():
     filepath, files = resolve_target(arg)
 
     if not filepath or not os.path.exists(filepath):
-        print("Usage: python log_viewer.py <logfile.log | folder>")
-        print("  - pass a folder to browse all .log files inside it")
+        print("Usage: python log_viewer.py <logfile.log | logfile.log.gz | folder>")
+        print("  - pass a .log or .gz file to open it")
+        print("  - pass a folder to browse all .log / .gz files inside it")
         print("  - or place a .log file in the current directory.")
         sys.exit(1)
 
